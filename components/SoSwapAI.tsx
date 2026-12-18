@@ -81,9 +81,11 @@ export default function SoSwapAI() {
   const voiceRef = useRef(false);
   const talking = busy || speaking;
   useEffect(() => {
+    const openAssistant = () => setOpen(true);
+    window.addEventListener('soswap:open-assistant', openAssistant);
     setCanSpeak(voiceSupported());
     try { if (localStorage.getItem(VOICE_KEY) === "1") { setVoiceOn(true); voiceRef.current = true; } } catch { /* storage unavailable */ }
-    return () => stopSpeaking();
+    return () => { window.removeEventListener('soswap:open-assistant', openAssistant); stopSpeaking(); };
   }, []);
   const say = (text: string) => speak(text, { start: () => setSpeaking(true), end: () => setSpeaking(false) });
   const toggleVoice = () => {

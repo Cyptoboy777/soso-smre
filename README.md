@@ -2,7 +2,7 @@
 
 **Trade smarter on SoDEX. Your keys, your wallet, with risk checks and an AI co-pilot that explains before you sign.**
 
-SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and perpetuals) powered by **SoSoValue** news, ETF flows and sector data. Code computes every price, size, liquidation and risk grade. AI only explains. Nothing trades without your wallet signature, and nothing ever trades automatically.
+SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and perpetuals) powered by **SoSoValue** news, ETF flows and sector data. Code computes every price, size, liquidation and risk grade. AI only explains. You enable a local trading key with a wallet signature. It signs your confirmed orders in this tab.
 
 | | |
 | --- | --- |
@@ -11,7 +11,7 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 | **Guide demo** | https://youtu.be/uuOAIz47hjU |
 | **Builder Race** | https://www.buildsoso.xyz (builder ID `2674`) |
 | **Stack** | Next.js 16 (App Router) · React 19 · Tailwind · framer-motion · TypeScript · deploys to Vercel from `main` |
-| **Checks** | 179 unit tests (`npm test`), `tsc --noEmit`, production build, browser checks at 390px and 1280px |
+| **Checks** | 197 unit tests (`npm test`), `tsc --noEmit`, production build, browser checks at 390px and 1280px |
 
 ## Why it is different
 
@@ -25,6 +25,7 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 ## Features
 
 ### Trade
+- **Quick swap and Market pulse** give visitors a live cost preview before connecting. Select a market, edit the amount, expand Costs and continue to the full swap review. See [release notes and owner setup](docs/interactive-markets.md).
 - **Swap (spot):** market and limit orders on every SoDEX spot pair, live Route Preview over the order book, chart, order book, safety strip, cost receipt, optional share card after a confirmed swap.
 - **Perps (futures):** market list with live mark, funding and open interest; AI-free risk setup (side, entry, stop, target, size, leverage) with a *Good to go / Wait / Risky* verdict; order preview with margin, fees and estimated liquidation; open, close, cancel; **Edit TP/SL** on an open position; daily-loss cap and max-open-positions limits; liquidation must be at least 2x further than the stop; leverage hard-capped at 10x (default 2x).
 - **Cross-Chain:** add funds from another chain or withdraw to one. You sign every route transaction. Quotes are estimates.
@@ -59,7 +60,7 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 - Reads a live SoDEX + SoSoValue snapshot on the server, refuses to ask for seed phrases, never gives price predictions.
 
 ### Monetisation (all optional)
-- **Builder fee** (SoDEX Builder Race): fully integrated for Spot and Perps. Approved users' orders carry `builder: {id: 2674, fee}` (0.01% with `NEXT_PUBLIC_BUILDER_FEE=10`). The fee prompt and fee lines appear only after the builder account is funded (SoDEX requires 100 vUSDC in Spot and 100 in Perps) and `NEXT_PUBLIC_BUILDER_ENABLED=1` is set. Until then no fee is shown or charged. If SoDEX refuses an approval, users can still trade and nothing is charged.
+- **Builder fee** is optional on Spot and Perps. A valid enabled configuration and user approval are required to attach an app fee. Verify the builder account and program requirements with SoDEX before enabling. A setting of 10 requests 0.01% per eligible fill.
 - **Referral link** and **tip address** boxes appear only when `NEXT_PUBLIC_REFERRAL_URL` / `NEXT_PUBLIC_TIP_ADDRESS` are set.
 - **Route fee** on cross-chain routes exists but is off (`NEXT_PUBLIC_ROUTE_FEE_BPS=0`).
 
@@ -91,7 +92,7 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 npm install
 cp .env.example .env.local   # fill in the values
 npm run dev                  # http://localhost:3000
-npm test                     # 179 unit tests
+npm test                     # 197 unit tests
 npx tsc --noEmit
 ```
 
@@ -105,6 +106,7 @@ See `.env.example` for the full list. Without a variable, that feature shows an 
 | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` | Optional non-Gemini assistant provider |
 | `NEXT_PUBLIC_BUILDER_ENABLED`, `NEXT_PUBLIC_BUILDER_ID`, `NEXT_PUBLIC_BUILDER_FEE` | Builder fee (public by design; `10` = 0.01%). The builder account needs at least 100 vUSDC in Spot and 100 in Perps |
 | `NEXT_PUBLIC_REFERRAL_URL`, `NEXT_PUBLIC_TIP_ADDRESS` | Optional support box |
+| `NEXT_PUBLIC_CONVERSION_EVENTS` | Optional Vercel event counts, disabled by default |
 | `NEXT_PUBLIC_WC_PROJECT_ID` | WalletConnect |
 | `RELAY_API_KEY`, `NEXT_PUBLIC_ROUTE_FEE_BPS` | Cross-chain routing |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `AI_DAILY_CAP` | Shared rate limits and AI budget |
@@ -123,7 +125,7 @@ Installable PWA (manifest, icons, service worker that never caches `/api`), layo
 
 ## Status and honest notes
 - Automated tests and browser checks (with mocked SoDEX responses) pass. Test a **tiny** real order first: order signing, TP/SL and fee approval depend on live SoDEX behaviour.
-- **Builder fee status:** the integration is complete, but fee collection starts only once the builder account is funded. Until then the app shows no fee line and trades without one.
+- **Builder fee status:** disabled by default. The app does not independently verify builder funding or settlement.
 - Tested on mainnet with small amounts by the owner. Keep amounts small until you trust your own setup.
 - Trading can lose money. Nothing in the app is financial advice, and no tool can guarantee against losses.
 - SoSwapDEX is independent and not operated by SoDEX or SoSoValue.

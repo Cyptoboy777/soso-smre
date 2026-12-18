@@ -19,6 +19,10 @@ for (const f of ['backtest', 'strategies', 'paper']) writeFileSync(join(d, f + '
 writeFileSync(join(d, 'backtest.test.ts'), readFileSync('tests/backtest.test.ts', 'utf8').replaceAll("'../lib/", "'./"));
 writeFileSync(join(d, 'trade-guard.test.ts'), readFileSync('tests/trade-guard.test.ts', 'utf8').replaceAll("from '../lib/trade-guard.ts'", "from './trade-guard.ts'").replaceAll("from '../lib/setup.ts'", "from './setup.ts'"));
 writeFileSync(join(d, 'grid-bot.test.ts'), readFileSync('tests/grid-bot.test.ts', 'utf8').replaceAll("from '../lib/grid-bot.ts'", "from './grid-bot.ts'").replaceAll("from '../lib/trade-guard.ts'", "from './trade-guard.ts'"));
+copyFileSync('lib/monetization.ts', join(d, 'monetization.ts'));
+writeFileSync(join(d, 'spot-quote.ts'), withTsExt(readFileSync('lib/spot-quote.ts', 'utf8')));
+writeFileSync(join(d, 'home.test.ts'), readFileSync('tests/home.test.ts', 'utf8').replaceAll("'../lib/", "'./"));
+const home = nodeTest(join(d, 'home.test.ts'));
 const setup = nodeTest(join(d, 'setup.test.ts'));
 const guard = nodeTest(join(d, 'trade-guard.test.ts'));
 const grid = nodeTest(join(d, 'grid-bot.test.ts'));
@@ -59,4 +63,4 @@ writeFileSync(join(r, 'tests', 'route-quote.test.ts'), readFileSync('tests/route
 const cfg = nodeTest(join(r, 'tests', 'sodex-config.test.ts'));
 const routes = nodeTest(join(r, 'tests', 'route-quote.test.ts'));
 
-process.exit((setup.status ?? 1) || (guard.status ?? 1) || (grid.status ?? 1) || (bt.status ?? 1) || (perps.status ?? 1) || (keys.status ?? 1) || (balances.status ?? 1) || (transfer.status ?? 1) || (swapUx.status ?? 1) || (journal.status ?? 1) || (watch.status ?? 1) || (brief.status ?? 1) || (rateLimit.status ?? 1) || (safeUrl.status ?? 1) || (voiceCmd.status ?? 1) || (walletDet.status ?? 1) || (cfg.status ?? 1) || (routes.status ?? 1));
+process.exit((home.status ?? 1) || (setup.status ?? 1) || (guard.status ?? 1) || (grid.status ?? 1) || (bt.status ?? 1) || (perps.status ?? 1) || (keys.status ?? 1) || (balances.status ?? 1) || (transfer.status ?? 1) || (swapUx.status ?? 1) || (journal.status ?? 1) || (watch.status ?? 1) || (brief.status ?? 1) || (rateLimit.status ?? 1) || (safeUrl.status ?? 1) || (voiceCmd.status ?? 1) || (walletDet.status ?? 1) || (cfg.status ?? 1) || (routes.status ?? 1));

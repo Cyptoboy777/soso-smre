@@ -16,6 +16,10 @@
  * Server routes (app/api): /api/sodex (gateway pass-through), /api/soso (SoSoValue, key stays server-side), /api/assistant, /api/route (cross-chain quotes; Relay key stays server-side, LI.FI is the no-key fallback).
  */
 
+import MarketFlow from '@/components/motion/MarketFlow';
+import MarketPulse from '@/components/MarketPulse';
+import SwapPreview from '@/components/SwapPreview';
+import { TokenMark, featuredTokens } from '@/components/TokenMark';
 import AnimalOrb from '@/components/AnimalFace';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'framer-motion';
 import MotionPage from '@/components/motion/MotionPage';
@@ -24,7 +28,9 @@ import AnimatedTabs from '@/components/motion/AnimatedTabs';
 import Reveal from '@/components/motion/Reveal';
 import SwapFeedback from '@/components/motion/SwapFeedback';
 import CountUp from '@/components/motion/CountUp';
-import HeroOrbit from '@/components/motion/HeroOrbit';
+import { quoteSwap, estimatedCosts, SECOND_LEG_FRACTION, type SwapBooks } from '@/lib/spot-quote';
+import { builderConfig, approvedRate, referralUrl } from '@/lib/monetization';
+import { countEvent } from '@/lib/events';
 import SuccessMark from '@/components/motion/SuccessMark';
 import QuoteRefreshRing from '@/components/motion/QuoteRefreshRing';
 import PendingOrdersPill, { type FlightRow } from '@/components/motion/PendingOrdersPill';
@@ -96,7 +102,7 @@ import {
   nextPollMs, statusLabel, txParams,
 } from '@/lib/routes/execute';
 import {
-  SWAP_QUOTE_POLL_MS, RECENT_PAIRS_KEY, LEAVE_FEES_KEY,
+  SWAP_QUOTE_POLL_MS, RECENT_PAIRS_KEY, LEAVE_FEES_KEY, decimalsOf, stripZeros, floorStep, fixedStr,
   amountForPercent, priceMovePct, shouldWarnPriceMove, formatPriceMove,
   readRecentPairs, pushRecentPair, classifyOrderStatus,
   sizeFromQuoteAmount, quoteFromSize, isLimitPriceFarFromMarket,
@@ -139,12 +145,9 @@ const VALUECHAIN = {
  * NEXT_PUBLIC_BUILDER_ENABLED = "1" turns the builder fee on. Off by default, so no fee prompt or fee line is shown.
  * NEXT_PUBLIC_BUILDER_ID  = this app's SoDEX account id (the builder id). Unset/0 disables the feature entirely.
  * NEXT_PUBLIC_BUILDER_FEE = requested fee in tenths of a basis point (10 = 1 bp = 0.01%). Spot cap is 2000. */
-const BUILDER_ID: number = (() => {
-  try { if (process.env.NEXT_PUBLIC_BUILDER_ENABLED !== '1') return 0; const n = Number(process.env.NEXT_PUBLIC_BUILDER_ID ?? 0); return Number.isInteger(n) && n > 0 ? n : 0; } catch { return 0; }
-})();
-const BUILDER_FEE: number = (() => {
-  try { const n = Number(process.env.NEXT_PUBLIC_BUILDER_FEE ?? 30); return Number.isInteger(n) && n >= 1 && n <= 2000 ? n : 30; } catch { return 30; }
-})();
+const { id: BUILDER_ID, fee: BUILDER_FEE } = builderConfig(
+  process.env.NEXT_PUBLIC_BUILDER_ENABLED, process.env.NEXT_PUBLIC_BUILDER_ID, process.env.NEXT_PUBLIC_BUILDER_FEE,
+);
 const bpText = (tenthsBp: number) => `${(tenthsBp / 10).toFixed(tenthsBp % 10 ? 1 : 0)} bp (${(tenthsBp / 1000).toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}%)`;
 const SODEX_SITE = 'https://sodex.com';
 const KEY_TTL_MS = 24 * 3600 * 1000; // API key lifetime used by the docs' registration example
@@ -186,16 +189,7 @@ const compact = (n: number) => (isFinite(n) ? Intl.NumberFormat('en-US', { notat
 const clamp = (n: number, a: number, b: number) => Math.min(b, Math.max(a, n));
 const short = (a: string) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
 const px = (n: number) => (!isFinite(n) ? '–' : n >= 1000 ? num(n, 2) : n >= 1 ? num(n, 4) : n >= 0.01 ? num(n, 5) : num(n, 8));
-const decimalsOf = (step: string) => { const i = step.indexOf('.'); return i < 0 ? 0 : step.length - i - 1; };
-const stripZeros = (s: string) => (s.includes('.') ? s.replace(/\.?0+$/, '') : s) || '0';
-/** Floor to the exchange step with no trailing zeros (the API rejects "0.4060"). */
-const floorStep = (x: number, step: string) => {
-  const st = Number(step);
-  const n = Math.floor(x / st + 1e-9);
-  return stripZeros((n * st).toFixed(decimalsOf(step)));
-};
 const roundTick = (x: number, tick: string) => stripZeros((Math.round(x / Number(tick)) * Number(tick)).toFixed(decimalsOf(tick)));
-const fixedStr = (x: number, dec: number) => stripZeros((Math.floor(x * 10 ** dec + 1e-9) / 10 ** dec).toFixed(dec));
 const hue = (s: string) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 const uid = (p = 'ss') => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 const asNum = (v: unknown) => { const n = Number(v); return isFinite(n) ? n : 0; };
@@ -526,7 +520,7 @@ async function fetchTickers(net: Net): Promise<Record<string, Ticker>> {
 }
 async function fetchBook(net: Net, symbol: string, limit = 20): Promise<{ bids: Level[]; asks: Level[] }> {
   const d: any = await request(net, `/spot/markets/${encodeURIComponent(symbol)}/orderbook?limit=${limit}`);
-  const toL = (a: any[]): Level[] => (a ?? []).map((x) => ({ price: asNum(x[0]), size: asNum(x[1]) })).filter((l) => l.price > 0);
+  const toL = (a: any[]): Level[] => (a ?? []).map((x) => ({ price: asNum(x[0]), size: asNum(x[1]) })).filter((l) => l.price > 0 && l.size > 0);
   return { bids: toL(d.bids).sort((a, b) => b.price - a.price), asks: toL(d.asks).sort((a, b) => a.price - b.price) };
 }
 async function fetchKlines(net: Net, symbol: string, interval: string, limit = 120): Promise<Candle[]> {
@@ -772,23 +766,6 @@ async function registerApiKey(net: Net, o: {
   }
 }
 
-/* ───────── quoting against the live order book ───────── */
-
-/** Selling `qty` base: walk bids. Returns proceeds (quote) and the average price. */
-function quoteSell(bids: Level[], qty: number) {
-  let left = qty, got = 0;
-  for (const l of bids) { const t = Math.min(left, l.size); got += t * l.price; left -= t; if (left <= 1e-12) break; }
-  const filled = qty - left;
-  return { quote: got, avg: filled > 0 ? got / filled : 0, shortfall: left > 1e-9 };
-}
-/** Spending `funds` quote: walk asks. Returns base received and the average price. */
-function quoteBuy(asks: Level[], funds: number) {
-  let left = funds, base = 0;
-  for (const l of asks) { const cost = l.size * l.price; const t = Math.min(left, cost); base += t / l.price; left -= t; if (left <= 1e-9) break; }
-  const spent = funds - left;
-  return { base, avg: base > 0 ? spent / base : 0, shortfall: left > 1e-6 };
-}
-
 /* ═════════════════════════ app store (context) ═════════════════════════ */
 
 type View = 'home' | 'swap' | 'perps' | 'markets' | 'cross' | 'bots' | 'skills' | 'guide' | 'portfolio' | 'wealth';
@@ -868,7 +845,15 @@ function useSoSwapStore(): Store {
   const [view, setViewNow] = useState<View>('home');
   // A heavy screen (charts, order books) renders in the background while the current one stays on screen, so a tab tap never shows a blank page.
   const [navPending, startNav] = useTransition();
-  const setView = useCallback((v: View) => { startNav(() => setViewNow(v)); }, []);
+  const setView = useCallback((v: View) => {
+    const url = new URL(window.location.href);
+    if ((url.searchParams.get('view') || 'home') !== v) {
+      if (v === 'home') url.searchParams.delete('view');
+      else url.searchParams.set('view', v);
+      window.history.pushState(null, '', url);
+    }
+    startNav(() => setViewNow(v));
+  }, []);
   const [ui, setUiState] = useState({ connect: false, key: false, settings: false });
   const [toasts, setToasts] = useState<{ id: number; kind: ToastKind; text: string }[]>([]);
   const [selected, setSelected] = useState('vBTC_vUSDC');
@@ -877,11 +862,17 @@ function useSoSwapStore(): Store {
   const [deadman, setDeadmanState] = useState(false);
 
   useEffect(() => {
-    try { const v = new URLSearchParams(window.location.search).get('view'); if (v && ['swap', 'markets', 'cross', 'bots', 'skills', 'guide'].includes(v)) setViewNow(v as View); } catch { /* ignore */ }
+    const readView = () => {
+      const v = new URLSearchParams(window.location.search).get('view');
+      setViewNow(v === 'portfolio' ? v : NAV.find(item => item.id === v)?.id ?? 'home');
+    };
+    readView();
+    window.addEventListener('popstate', readView);
     setNetState(lsGet<Net>('soswap.net', 'mainnet'));
     setFavs(lsGet<string[]>('soswap.favs', []));
     setSlippageState(lsGet<string>('soswap.slip', '0.5'));
     setDeadmanState(lsGet<boolean>('soswap.deadman', false));
+    return () => window.removeEventListener('popstate', readView);
   }, []);
 
   const toast = useCallback((kind: ToastKind, text: string) => {
@@ -908,10 +899,11 @@ function useSoSwapStore(): Store {
   useEffect(() => {
     let stop = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    setMarketLoading(true); setSyms([]); setTickers({});
+    setMarketLoading(true); setSyms([]); setTickers({}); setLastTick(0); setMarketErr(null);
     const loadStatic = async () => {
       try {
         const [s, c] = await Promise.all([fetchSymbols(net), fetchCoins(net)]);
+        if (!s.length) throw new Error('No markets returned by SoDEX.');
         if (stop) return;
         setSyms(s); setCoins(c); setMarketErr(null);
         return true;
@@ -922,13 +914,14 @@ function useSoSwapStore(): Store {
       if (typeof document !== 'undefined' && document.hidden) { timer = setTimeout(() => loop(staticOk), 2000); return; }
       let ok = staticOk;
       if (!ok) ok = !!(await loadStatic());
+      if (stop) return;
       if (ok) {
-        try { const t = await fetchTickers(net); if (!stop) { setTickers(t); setLastTick(Date.now()); setMarketErr(null); } }
+        try { const t = await fetchTickers(net); if (!Object.keys(t).length) throw new Error('No prices returned by SoDEX.'); if (!stop) { setTickers(t); setLastTick(Date.now()); setMarketErr(null); } }
         catch (e: any) { if (!stop) setMarketErr(e?.message ?? 'Failed to load prices'); }
       }
       if (!stop) { setMarketLoading(false); timer = setTimeout(() => loop(ok), ok ? 4000 : 6000); }
     };
-    loadStatic().then((ok) => loop(!!ok));
+    loop(false);
     return () => { stop = true; if (timer) clearTimeout(timer); };
   }, [net, reloadN]);
 
@@ -1220,47 +1213,69 @@ function useSoSwapStore(): Store {
 
   /* ───── trading actions ───── */
   /* ───── builder fee approval ───── */
-  const [approvedFee, setApprovedFee] = useState<number | undefined>(undefined);
+  const feeOwner = `${net}:${addr?.toLowerCase()}:${accountID}`;
+  const [approval, setApproval] = useState<{owner: string; rate: number}>();
+  const approvedFee = approval?.owner === feeOwner ? approval.rate : undefined;
+  const feeOperation = useRef(0);
   useEffect(() => {
-    setApprovedFee(undefined);
+    const op = ++feeOperation.current;
+    setApproval(undefined);
     if (!BUILDER_ID || !addr || !accountID) return;
-    let stop = false;
-    fetchBuilderApproval(net, addr).then((f) => { if (!stop) setApprovedFee(f); }).catch(() => { if (!stop) setApprovedFee(0); });
-    return () => { stop = true; };
-  }, [addr, accountID, net]);
-  const fee = approvedFee ? Math.min(BUILDER_FEE, approvedFee) : 0;
+    fetchBuilderApproval(net, addr).catch(() => 0).then(rate => {
+      if (op === feeOperation.current) setApproval({owner: feeOwner, rate});
+    });
+    return () => { ++feeOperation.current; };
+  }, [addr, accountID, net, feeOwner]);
+  const fee = approvedRate(BUILDER_FEE, approvedFee);
   const feeInFlight = useRef(false);
   const approveBuilder = useCallback(async (aid?: number, engine: 'spot' | 'perps' = 'spot'): Promise<'approved' | 'already'> => {
     if (!wallet || !addr) throw new Error('Connect a wallet first.');
     const acc = aid && aid > 0 ? aid : accountID;
     if (!acc) throw new Error('No SoDEX account found for this wallet. Deposit on sodex.com first.');
     if (!BUILDER_ID) throw new Error('The app fee is not configured on this deployment.');
-    if (feeInFlight.current) throw new Error('A fee approval is already waiting for your wallet. Finish or cancel it first.');
-    // Read the approval SoDEX currently holds for this engine before asking for another signature.
-    const current = () => (engine === 'perps' ? fetchPerpBuilderFee : fetchBuilderApproval)(net, wallet.address);
-    const markApproved = async () => { if (engine === 'spot') setApprovedFee(await fetchBuilderApproval(net, wallet.address).catch(() => BUILDER_FEE)); };
-    try { if (feeAlreadyApproved(await current(), BUILDER_FEE)) { await markApproved(); return 'already'; } } catch { /* status unreadable: continue and let SoDEX decide */ }
+    if (feeInFlight.current) throw new Error('A fee approval is already waiting for your wallet.');
     feeInFlight.current = true;
+    const op = engine === 'spot' ? ++feeOperation.current : feeOperation.current;
+    const current = () => (engine === 'perps' ? fetchPerpBuilderFee : fetchBuilderApproval)(net, wallet.address).catch(() => 0);
+    const checkAccount = () => {
+      if (op !== feeOperation.current) throw new Error('Account changed. Check the fee status in your current account.');
+    };
     try {
-      await approveBuilderFee(net, { address: wallet.address, accountID: acc, builderID: BUILDER_ID, maxFeeRate: BUILDER_FEE, signTyped: walletSign });
-    } catch (e: any) {
-      if (e instanceof ApiError && e.raw) {
-        // SoDEX can answer with an error although the approval was recorded. Re-read the status before reporting a failure.
-        let rate = 0; try { rate = await current(); } catch { /* unreadable: treat as not approved */ }
-        if (feeAlreadyApproved(rate, BUILDER_FEE)) { await markApproved(); return 'approved'; }
-        // No automatic re-send: the wallet signature is bound to a one-time nonce, so a retry needs a fresh signature the user triggers.
-        throw new Error(feeApprovalFailure(e.code, e.raw, typeof location !== 'undefined' && /[?&]debug\b/.test(location.search)));
+      let rate = await current();
+      checkAccount();
+      if (feeAlreadyApproved(rate, BUILDER_FEE)) {
+        if (engine === 'spot') setApproval({owner: feeOwner, rate});
+        return 'already';
       }
-      throw e;
+      let failure: ApiError | undefined;
+      try {
+        await approveBuilderFee(net, { address: wallet.address, accountID: acc, builderID: BUILDER_ID, maxFeeRate: BUILDER_FEE, signTyped: walletSign });
+      } catch (e) {
+        if (!(e instanceof ApiError && e.raw)) throw e;
+        failure = e;
+      }
+      // A signed request can be pending. Only use the rate confirmed by SoDEX for this engine.
+      rate = await current();
+      checkAccount();
+      if (engine === 'spot') setApproval({owner: feeOwner, rate});
+      if (!feeAlreadyApproved(rate, BUILDER_FEE)) {
+        if (failure) throw new Error(feeApprovalFailure(failure.code, failure.raw, typeof location !== 'undefined' && /[?&]debug\b/.test(location.search)));
+        throw new Error('SoDEX has not confirmed the fee approval yet. Check the status before trying again.');
+      }
+      if (net === 'mainnet') countEvent('Fee approved');
+      return 'approved';
     } finally { feeInFlight.current = false; }
-    await markApproved();
-    return 'approved';
-  }, [wallet, addr, accountID, net, walletSign]);
+  }, [wallet, addr, accountID, net, walletSign, feeOwner]);
   const revokeBuilder = useCallback(async () => {
     if (!wallet || !addr || !accountID || !BUILDER_ID) throw new Error('Connect a wallet first.');
-    await approveBuilderFee(net, { address: wallet.address, accountID, builderID: BUILDER_ID, maxFeeRate: 0, signTyped: walletSign });
-    setApprovedFee(0);
-  }, [wallet, addr, accountID, net, walletSign]);
+    if (feeInFlight.current) throw new Error('A fee change is already in progress.');
+    feeInFlight.current = true;
+    const op = ++feeOperation.current;
+    try {
+      await approveBuilderFee(net, { address: wallet.address, accountID, builderID: BUILDER_ID, maxFeeRate: 0, signTyped: walletSign });
+      if (op === feeOperation.current) setApproval({owner: feeOwner, rate: 0});
+    } finally { feeInFlight.current = false; }
+  }, [wallet, addr, accountID, net, walletSign, feeOwner]);
   const builder = useMemo(() => ({ enabled: BUILDER_ID > 0, fee: BUILDER_FEE, approvedFee, active: fee > 0, approve: approveBuilder, revoke: revokeBuilder }),
     [approvedFee, fee, approveBuilder, revokeBuilder]);
 
@@ -1458,11 +1473,7 @@ const Logo = ({ size = 36, glow = true }: { size?: number; glow?: boolean }) => 
     <path d="M9 46 21 55.500v-19z" fill="url(#ssW)" stroke="url(#ssW)" strokeWidth="3" strokeLinejoin="round" />
   </svg>
 );
-const Wordmark = () => (
-  <span className="text-[17px] font-extrabold tracking-tight text-zinc-50">
-    So<span className="bg-gradient-to-r from-orange-300 to-orange-500 bg-clip-text text-transparent">SwapDEX</span>
-  </span>
-);
+const Wordmark = () => <span>SoSwap<span>DEX</span></span>;
 
 /** Real token logos from public icon CDNs (tried in order); a letter avatar is shown only if none has the token. */
 const ICON_SOURCES = [
@@ -1491,6 +1502,7 @@ const TokenIcon = ({ name, size = 28 }: { name: string; size?: number }) => {
   const srcs = useMemo(() => iconSources(name).filter((u) => !ICON_MISS.has(u)), [name]);
   const [i, setI] = useState(0);
   useEffect(() => setI(0), [name]);
+  if (featuredTokens.has(name)) return <TokenMark name={name} size={size} />;
   if (i < srcs.length) {
     return (
       <img src={srcs[i]} alt={name} width={size} height={size} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => { ICON_MISS.add(srcs[i]); setI((n) => n + 1); }}
@@ -1690,15 +1702,28 @@ const Chg = ({ pct }: { pct: number }) => (
 
 /** Optional income channels. Each one shows only when its public env value is set, so nothing fake is ever displayed. */
 const TIP_ADDRESS = /^0x[0-9a-fA-F]{40}$/.test(process.env.NEXT_PUBLIC_TIP_ADDRESS ?? '') ? (process.env.NEXT_PUBLIC_TIP_ADDRESS as string) : '';
-const REFERRAL_URL = /^https:\/\/[^\s]+$/.test(process.env.NEXT_PUBLIC_REFERRAL_URL ?? '') ? (process.env.NEXT_PUBLIC_REFERRAL_URL as string) : '';
+const REFERRAL_URL = referralUrl(process.env.NEXT_PUBLIC_REFERRAL_URL);
+function ReferralLink() {
+  const S = useS();
+  if (!REFERRAL_URL || S.net !== 'mainnet' || S.accountID) return null;
+  return (
+    <div className="ss-referral">
+      <a href={REFERRAL_URL} rel="noopener noreferrer sponsored" target="_blank" onClick={() => countEvent('Referral opened')}>
+        Join SoDEX with our referral link <ArrowUpRight size={15} />
+      </a>
+      <p>SoSwapDEX may earn a referral reward if you sign up through this link.</p>
+    </div>
+  );
+}
 function SupportBox() {
-  if (!TIP_ADDRESS && !REFERRAL_URL) return null;
+  const S = useS();
+  if (S.net !== 'mainnet' || (!TIP_ADDRESS && (!REFERRAL_URL || S.accountID || S.view === 'home' || S.view === 'swap'))) return null;
   return (
     <div className="mt-10 rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
       <p className="text-sm font-medium text-zinc-100">Enjoying SoSwapDEX?</p>
-      <p className="mt-1 text-[13px] text-zinc-400">The app is free and non-custodial. If it helps you, you can support it. This is optional and never affects your trades.</p>
+      <p className="mt-1 text-[13px] text-zinc-400">Support is optional. You can use SoSwapDEX without a referral or tip.</p>
       <div className="mt-3 flex min-w-0 flex-wrap items-center gap-3">
-        {REFERRAL_URL && <a href={REFERRAL_URL} target="_blank" rel="noopener noreferrer" className="rounded-xl bg-orange-500 px-4 py-2 text-sm font-medium text-black transition hover:bg-orange-400">Join SoDEX with our link</a>}
+        {S.view !== 'home' && S.view !== 'swap' && <ReferralLink />}
         {TIP_ADDRESS && <span className="flex min-w-0 items-center gap-1 rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-zinc-300"><span className="min-w-0 break-all">Tip (USDC): {TIP_ADDRESS}</span><CopyBtn text={TIP_ADDRESS} /></span>}
       </div>
     </div>
@@ -1731,9 +1756,9 @@ function BuilderBlock() {
     <div className="rounded-2xl border border-white/[0.07] bg-black/30 p-3">
       <div className="mb-1.5 flex items-center justify-between">
         <span className="flex items-center gap-2 text-sm font-semibold text-zinc-100"><Coins className="h-4 w-4 text-orange-400" />SoSwapDEX fee</span>
-        <Badge tone={b.active ? 'emerald' : 'zinc'}>{b.active ? 'Approved' : b.approvedFee === undefined ? 'Checking…' : 'Not approved'}</Badge>
+        <Badge tone={b.active ? 'emerald' : 'zinc'}>{b.active ? 'Approved' : S.accountID && b.approvedFee === undefined ? 'Checking…' : 'Inactive'}</Badge>
       </div>
-      <p className="mb-2 text-[11px] leading-relaxed text-zinc-500">SoSwapDEX earns at most <b className="text-zinc-300">{bpText(b.fee)}</b> of each filled order, on top of SoDEX's own fees. You approve this once with a wallet signature (no gas, no funds move) and can revoke it any time.</p>
+      <p className="mb-2 text-[11px] leading-relaxed text-zinc-500">SoSwapDEX earns at most <b className="text-zinc-300">{bpText(approvedRate(b.fee, b.approvedFee) || b.fee)}</b> of each filled order, on top of SoDEX's own fees. You approve this once with a wallet signature (no gas, no funds move) and can revoke it any time.</p>
       {b.active
         ? <Button size="sm" variant="danger" loading={busy} onClick={() => run(b.revoke, 'SoSwapDEX fee approval revoked.')}>Revoke approval</Button>
         : <Button size="sm" variant="primary" loading={busy} disabled={!S.accountID} onClick={() => run(async () => { const r = await b.approve(); S.toast('ok', r === 'already' ? FEE_APPROVAL_ALREADY : 'SoSwapDEX fee approved.'); }, '')}>Approve SoSwapDEX fee</Button>}
@@ -2006,6 +2031,7 @@ function SettingsModal() {
   return (
     <Modal open={S.ui.settings} onClose={close} title="Settings">
       <div className="space-y-5">
+        {S.wallet && S.builder.enabled && <BuilderBlock />}
         <Field label="Network">
           <Segmented value={S.net} onChange={(n) => { S.setNet(n); S.toast('info', `Switched to ${NETS[n].label}.`); }} options={[{ value: 'mainnet', label: 'Mainnet' }, { value: 'testnet', label: 'Testnet' }]} />
         </Field>
@@ -2169,22 +2195,20 @@ function ReviewModal({ open, onClose, title, rows, warn, confirmLabel, run, rece
   const [msg, setMsg] = useState('');
   const [acked, setAcked] = useState(false);
   const [movedPct, setMovedPct] = useState(0);
-  const skipWarn = useRef(false);
-  useEffect(() => { if (open) { setState('idle'); setMsg(''); setAcked(false); skipWarn.current = false; setMovedPct(0); } }, [open]);
+  useEffect(() => { if (open) { setState('idle'); setMsg(''); setAcked(false); setMovedPct(0); } }, [open]);
   const go = async (force = false) => {
     if (ack && !acked) return;
-    if (state === 'busy' || state === 'checking') return;
-    if (preflight && !force && !skipWarn.current) {
+    if (blocked || state === 'busy' || state === 'checking') return;
+    if (preflight) {
       setState('checking'); setMsg('Checking the live price…');
       try {
         const r = await preflight();
-        if (r.warn) { setMovedPct(r.movedPct ?? 0); setState('price-warn'); setMsg(''); return; }
+        if (r.warn && !force) { setMovedPct(r.movedPct ?? 0); setState('price-warn'); setMsg(''); return; }
       } catch {
-        setState('error'); setMsg('Could not refresh the price. Please try again.');
+        setState('error'); setMsg('Could not confirm this quote within your limits. Refresh the price or change the amount.');
         return;
       }
     }
-    skipWarn.current = false;
     setState('busy'); setMsg('Signing and submitting…');
     try { const r = await run((s) => setMsg(s)); setState('done'); setMsg(r || 'Done'); }
     catch (e: any) { setState('error'); setMsg(e?.message ?? 'Something went wrong'); }
@@ -2226,7 +2250,7 @@ function ReviewModal({ open, onClose, title, rows, warn, confirmLabel, run, rece
             <p>{formatPriceMove(movedPct)}</p>
             <div className="ss-price-warn-actions">
               <Button onClick={refreshQuote}>Refresh quote</Button>
-              <Button variant="primary" disabled={!!ack && !acked} onClick={() => { skipWarn.current = true; go(true); }}>Continue</Button>
+              <Button variant="primary" disabled={blocked || (!!ack && !acked)} onClick={() => { go(true); }}>Continue</Button>
             </div>
           </div>
         )}
@@ -2254,6 +2278,7 @@ function useBooks(names: string[], ms = 1800, limit = 25) {
   const [updatedAt, setUpdatedAt] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const dep = names.join('|');
+  const requestId = useRef(0);
   const namesRef = useRef(names);
   namesRef.current = names;
   const netRef = useRef(S.net);
@@ -2261,6 +2286,7 @@ function useBooks(names: string[], ms = 1800, limit = 25) {
   const sched = useRef<{ schedule: () => void; cancel: () => void } | null>(null);
 
   const run = useCallback(async () => {
+    const id = ++requestId.current;
     const nms = namesRef.current;
     if (!nms.length) return {} as Record<string, { bids: Level[]; asks: Level[] }>;
     setRefreshing(true);
@@ -2268,19 +2294,25 @@ function useBooks(names: string[], ms = 1800, limit = 25) {
       const res = await Promise.all(nms.map((n) => fetchBook(netRef.current, n, limit)));
       const nb: Record<string, { bids: Level[]; asks: Level[] }> = {};
       nms.forEach((n, i) => { nb[n] = res[i]; });
-      setBooks((b) => ({ ...b, ...nb }));
+      if (id !== requestId.current) return {} as SwapBooks;
+      setBooks(nb);
       setUpdatedAt(Date.now());
       setErr(null);
       return nb;
     } catch (e: any) {
-      setErr(e?.message ?? 'Order book unavailable');
+      if (id === requestId.current) {
+        setErr(e?.message ?? 'Order book unavailable');
+        setBooks({}); setUpdatedAt(0);
+      }
       return {} as Record<string, { bids: Level[]; asks: Level[] }>;
     } finally {
-      setRefreshing(false);
+      if (id === requestId.current) setRefreshing(false);
     }
   }, [limit]);
 
   useEffect(() => {
+    ++requestId.current;
+    setBooks({}); setErr(null); setUpdatedAt(0); setRefreshing(false);
     if (!names.length) return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2302,7 +2334,7 @@ function useBooks(names: string[], ms = 1800, limit = 25) {
     sched.current = { schedule, cancel: () => { if (timer) { clearTimeout(timer); timer = undefined; } } };
     loop();
     document.addEventListener('visibilitychange', onVis);
-    return () => { stop = true; if (timer) clearTimeout(timer); sched.current = null; document.removeEventListener('visibilitychange', onVis); };
+    return () => { ++requestId.current; stop = true; if (timer) clearTimeout(timer); sched.current = null; document.removeEventListener('visibilitychange', onVis); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dep, S.net, ms, limit, run]);
 
@@ -2489,42 +2521,6 @@ const TokenBtn = ({ a, onClick }: { a?: Asset; onClick: () => void }) => (
 );
 
 
-type SwapBooks = Record<string, { bids: Level[]; asks: Level[] }>;
-function quoteSwap(fromA: Asset, toA: Asset, amt: number, books: SwapBooks) {
-  if (!fromA || !toA || !amt || fromA.key === toA.key) return null;
-  let proceeds = amt, impact = 0, notional = amt, feeUsd = 0, short = false, loading = false;
-  const route: string[] = [fromA.key];
-  let sellAvg = 0, buyAvg = 0;
-  if (!fromA.isQuote) {
-    const b = books[fromA.symbol!.name];
-    if (!b) loading = true; else {
-      const r = quoteSell(b.bids, amt);
-      notional = r.quote; short = short || r.shortfall; sellAvg = r.avg;
-      feeUsd += r.quote * fromA.symbol!.taker;
-      proceeds = r.quote * (1 - fromA.symbol!.taker);
-      if (b.bids[0]) impact += Math.max(0, ((b.bids[0].price - r.avg) / b.bids[0].price) * 100);
-    }
-    route.push('USDC');
-  }
-  let out = proceeds;
-  if (!toA.isQuote) {
-    const b = books[toA.symbol!.name];
-    if (!b) loading = true; else {
-      const r = quoteBuy(b.asks, proceeds);
-      short = short || r.shortfall; buyAvg = r.avg;
-      feeUsd += proceeds * toA.symbol!.taker;
-      out = r.base * (1 - toA.symbol!.taker);
-      if (b.asks[0]) impact += Math.max(0, ((r.avg - b.asks[0].price) / b.asks[0].price) * 100);
-    }
-  }
-  route.push(toA.key === 'USDC' ? '' : toA.key);
-  const legsN = (!fromA.isQuote ? 1 : 0) + (!toA.isQuote ? 1 : 0);
-  const minNotionals = [fromA, toA].filter((a) => !a.isQuote).map((a) => Number(a.symbol!.minNotional));
-  const legNotional = !fromA.isQuote ? notional : amt;
-  const belowMin = minNotionals.length > 0 && legNotional < Math.max(...minNotionals);
-  return { out, impact, feeUsd, short, loading, notional, route: route.filter(Boolean), legsN, belowMin, minNotional: Math.max(0, ...minNotionals), sellAvg, buyAvg };
-}
-
 function takeSwapIntent() {
   const i = { side: swapIntent.side, usd: swapIntent.usd, focus: !!swapIntent.focus };
   swapIntent.pair = undefined; swapIntent.side = undefined; swapIntent.usd = undefined; swapIntent.focus = undefined;
@@ -2667,7 +2663,7 @@ function SwapPanel() {
     if (!q || q.loading || !fromA || !toA) return null;
     const legs: { sym: Sym; side: 'buy' | 'sell'; usd: number }[] = [];
     if (!fromA.isQuote) legs.push({ sym: fromA.symbol!, side: 'sell', usd: q.notional });
-    if (!toA.isQuote) legs.push({ sym: toA.symbol!, side: 'buy', usd: fromA.isQuote ? amt : q.notional * (1 - fromA.symbol!.taker) });
+    if (!toA.isQuote) legs.push({ sym: toA.symbol!, side: 'buy', usd: q.buyFunds });
     const order: Grade[] = ['safe', 'caution', 'avoid'];
     let grade: Grade = 'safe'; const flags: Flag[] = [];
     for (const l of legs) {
@@ -2680,14 +2676,14 @@ function SwapPanel() {
     return { grade, flags };
   }, [q, books, fromA, toA, amt, S.tickers]);
 
-  const builderBp = S.builder.active ? Math.min(S.builder.fee, S.builder.approvedFee ?? 0) : 0;
+  const builderBp = approvedRate(S.builder.fee, S.builder.approvedFee);
   const receipt = q && !q.loading ? (() => {
-    const impactUsd = (q.notional * q.impact) / 100;
-    const appFee = (q.notional * builderBp * q.legsN) / 100000;
-    const totalUsd = impactUsd + q.feeUsd + appFee;
-    const notes = [`Price cap set at ${slip}% slippage, so the order will not fill worse than that.`];
-    if (q.legsN > 1) notes.push('Two market orders via USDC: both legs are included above.');
-    return { impactUsd, appFee, totalUsd, pct: q.notional > 0 ? (totalUsd / q.notional) * 100 : 0, notes };
+    const costs = estimatedCosts(q, builderBp);
+    const notes = [`Each order uses a ${slip}% price limit from the best price. It may fill partially or not at all.`];
+    if (q.pay !== amt) notes.push(`The exchange rounds your payment down to ${q.pay} ${fromKey}.`);
+    if (costs.appFee) notes.push('The output estimate is before the additional app fee.');
+    if (q.legsN > 1) notes.push('Both orders are included. A 0.1% rounding buffer stays in USDC after the first leg.');
+    return { ...costs, notes };
   })() : null;
 
   const guardInputFor = (amtN: number): GuardInput | null => {
@@ -2696,7 +2692,7 @@ function SwapPanel() {
     if (!qq) return null;
     const legs: { name: string; side: 'buy' | 'sell'; usd: number }[] = [];
     if (!fromA.isQuote) legs.push({ name: fromA.symbol!.name, side: 'sell', usd: qq.notional });
-    if (!toA.isQuote) legs.push({ name: toA.symbol!.name, side: 'buy', usd: fromA.isQuote ? amtN : qq.notional * (1 - fromA.symbol!.taker) });
+    if (!toA.isQuote) legs.push({ name: toA.symbol!.name, side: 'buy', usd: qq.buyFunds });
     let spreadPct = 0, coveragePct = 100, bookReady = !qq.loading, rangePct = 0, volShare = 0;
     for (const l of legs) {
       const b = books[l.name];
@@ -2713,7 +2709,7 @@ function SwapPanel() {
     }
     const latestRow = etfFeed.data && etfAsset && etfFeed.data.length ? [...etfFeed.data].sort((a, b) => String(b.date).localeCompare(String(a.date)))[0] : null;
     const latestEtf = latestRow && etfAsset ? { asset: etfAsset, date: latestRow.date, inflow: latestRow.inflow } : null;
-    const appFee = (qq.notional * builderBp * qq.legsN) / 100000;
+    const { appFee } = estimatedCosts(qq, builderBp);
     return {
       amount: amtN, available: avail, isFromQuote: fromA.isQuote, fromStep: fromA.symbol?.step,
       notionalUsd: qq.notional, feeUsd: qq.feeUsd, builderFeeUsd: appFee,
@@ -2749,8 +2745,9 @@ function SwapPanel() {
   else if (halted) { cta = 'Market halted'; ctaDisabled = true; }
   else if (!amt) { cta = 'Enter an amount'; ctaDisabled = true; }
   else if (amt > avail + 1e-12) { cta = `Insufficient ${fromKey}`; ctaDisabled = true; }
-  else if (q?.loading) { cta = 'Fetching quote…'; ctaDisabled = true; }
+  else if (!q || q.loading || bookErr) { cta = bookErr ? 'Quote unavailable' : 'Fetching quote…'; ctaDisabled = true; }
   else if (q?.short) { cta = 'Not enough liquidity'; ctaDisabled = true; }
+  else if (q?.belowQty) { cta = `Minimum ${fromA?.symbol?.marketMinQty} ${fromKey}`; ctaDisabled = true; }
   else if (q?.belowMin) { cta = `Minimum order ≈ $${q.minNotional}`; ctaDisabled = true; }
   else if (tooMuchImpact) { cta = 'Price impact above slippage'; ctaDisabled = true; }
   else if (S.orderInFlight) { cta = 'Order in flight…'; ctaDisabled = true; }
@@ -2797,7 +2794,7 @@ function SwapPanel() {
       funds = Math.max(0, f.quote - f.feeQuote);
       summary = `Sold ${num(f.base, 8)} ${symSell.base} @ ${px(f.avg)}`;
       if (f.avg > 0 && f.base > 0) captured = { symbol: symSell.name, side: 'sell', price: f.avg, qty: f.base, tick: symSell.tick, step: symSell.step };
-      if (symBuy) funds *= 0.999; // keep a small buffer for rounding
+      if (symBuy) funds *= SECOND_LEG_FRACTION; // keep a small buffer for rounding
     }
     // leg 2: buy the target token with USDC
     if (symBuy) {
@@ -2827,19 +2824,21 @@ function SwapPanel() {
   const [shareData, setShareData] = useState<ShareData | null>(null);
   const runTracked = async (progress: (s: string) => void): Promise<string> => {
     setExec('pending');
-    try { const snap = q && receipt ? { pay: `${amount} ${fromKey}`, get: `${num(q.out, 6)} ${toKey}`, costPct: receipt.pct, netLabel: NETS[S.net].label } : null; const r = await runSwap(progress); const ok = !/fill pending/.test(r); if (ok) { try { window.dispatchEvent(new Event('soswap-fills-changed')); } catch { /* ignore */ } lsSet('soswap.swapped', true); const next = pushRecentPair(readRecentPairs(lsGet<unknown>(RECENT_PAIRS_KEY, [])), fromKey, toKey); lsSet(RECENT_PAIRS_KEY, next); setRecent(next); if (snap) setShareData(snap); } setExec(ok ? 'success' : 'idle'); return r; }
+    try { const snap = q && receipt ? { pay: `${amount} ${fromKey}`, get: `${num(q.out, 6)} ${toKey}`, costPct: receipt.pct, netLabel: NETS[S.net].label } : null; const r = await runSwap(progress); const ok = !/fill pending/.test(r); if (ok) { try { window.dispatchEvent(new Event('soswap-fills-changed')); } catch { /* ignore */ } lsSet('soswap.swapped', true); if (S.net === 'mainnet') countEvent('Spot fill'); const next = pushRecentPair(readRecentPairs(lsGet<unknown>(RECENT_PAIRS_KEY, [])), fromKey, toKey); lsSet(RECENT_PAIRS_KEY, next); setRecent(next); if (snap) setShareData(snap); } setExec(ok ? 'success' : 'idle'); return r; }
     catch (e) { setExec('error'); throw e; }
   };
   const swapStatus = exec !== 'idle' ? exec : q && !q.loading && q.out && !q.short && !q.belowMin ? 'preview' : 'idle';
 
   const runPreflight = async () => {
-    if (!fromA || !toA || !amt) return { warn: false };
+    if (!fromA || !toA || !amt) throw new Error('Select two tokens and enter an amount.');
     const names = legNames;
     const res = await Promise.all(names.map((n) => fetchBook(S.net, n, 40)));
     const fresh: SwapBooks = { ...books };
     names.forEach((n, i) => { fresh[n] = res[i]; });
     const live = quoteSwap(fromA, toA, amt, fresh);
-    if (!live || live.loading || !(live.out > 0)) return { warn: false };
+    if (!live || live.loading || live.short || live.belowMin || !(live.out > 0) || live.impact > slip) {
+      throw new Error('The updated order book cannot fill this amount within your limits. Refresh the quote.');
+    }
     const rate = live.out / amt;
     const movedPct = priceMovePct(previewSnap.current.rate, rate);
     const warn = shouldWarnPriceMove(previewSnap.current.rate, rate, slip);
@@ -2849,7 +2848,8 @@ function SwapPanel() {
   const onRefreshQuote = async () => {
     const nb = await refreshNow();
     if (!fromA || !toA || !amt) return;
-    const live = quoteSwap(fromA, toA, amt, { ...books, ...nb });
+    const live = quoteSwap(fromA, toA, amt, nb);
+    if (!live || live.loading || live.short || live.belowMin || !(live.out > 0)) throw new Error('Quote unavailable.');
     if (live && live.out > 0) previewSnap.current = { rate: live.out / amt };
   };
 
@@ -2908,7 +2908,7 @@ function SwapPanel() {
             <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100"><Star className="h-4 w-4 fill-orange-400 text-orange-400" />Route Preview (SoDEX)</h3>
             <div className="flex items-center gap-2">
               <QuoteRefreshRing intervalMs={intervalMs} updatedAt={updatedAt} refreshing={refreshing} onRefresh={() => { void refreshNow(); }} disabled={!legNames.length} />
-              <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">{S.marketErr ? 'Offline' : 'Live'}</span>
+              <Badge tone={bookErr || S.marketErr ? 'rose' : !updatedAt ? 'zinc' : 'emerald'}>{bookErr || S.marketErr ? 'Offline' : !updatedAt ? 'Waiting' : 'Live'}</Badge>
             </div>
           </div>
           {routeRows ? (
@@ -2918,6 +2918,8 @@ function SwapPanel() {
               <div style={{ '--i': 5 } as React.CSSProperties}><Row k="Price impact" v={<Num v={`${q!.impact < 0.01 ? '<0.01' : q!.impact.toFixed(2)}%`} />} tone={q!.impact > slip ? 'bad' : q!.impact > slip / 2 ? 'warn' : 'good'} /></div>
               <div style={{ '--i': 6 } as React.CSSProperties}><Row k={`Min received (${slip}%)`} v={<Num v={`${num(minOut, 6)} ${toKey}`} />} /></div>
               <div style={{ '--i': 7 } as React.CSSProperties}><Row k="Fee (taker, est.)" v={<Num v={usd(q!.feeUsd, 4)} />} /></div>
+              {receipt && builderBp > 0 && <Row k="Additional app fee (est.)" v={usd(receipt.appFee, 4)} />}
+              {receipt && !q!.short && !q!.belowMin && <Row k="Estimated total cost" v={usd(receipt.totalUsd, 4)} />}
             </div>
           ) : (
             <div className="space-y-2.5 text-[13px]">
@@ -2946,16 +2948,21 @@ function SwapPanel() {
       <Button variant="primary" size="lg" className="mt-4 w-full !h-12 !rounded-lg" disabled={ctaDisabled || S.orderInFlight} onClick={ctaAction}>
         {!S.wallet && <Wallet className="h-4 w-4" />}{!S.wallet ? 'Connect Wallet to Swap' : cta === 'Review swap' ? 'Swap on SoDEX' : cta}
       </Button>
-      <p className="mt-3 flex items-center justify-center gap-1.5 text-[11px] text-zinc-500"><ShieldCheck className="h-3.5 w-3.5 text-orange-400" />You sign in your wallet. We never ask for a seed phrase.</p>
+      <p className="mt-3 flex items-center justify-center gap-1.5 text-[11px] text-zinc-500"><ShieldCheck className="h-3.5 w-3.5 text-orange-400" />Your tab’s trading key signs after you confirm. Never share a seed phrase.</p>
       <SwapFeedback status={swapStatus} />
 
       <ReviewModal open={review} onClose={() => setReview(false)} title="Review swap" confirmLabel="Confirm swap" run={runTracked}
-        doneExtra={<div className="space-y-3">{fillExit && lastFill && <SmartExitCard suggestion={fillExit} onPrefill={(kind) => prefillExit(kind, fillExit, lastFill.symbol)} />}{shareData ? <ShareTrade data={shareData} /> : null}</div>}
+        doneExtra={<div className="space-y-3">
+          {S.builder.enabled && !S.builder.active && S.accountID ? <details>
+            <summary className="cursor-pointer text-sm text-orange-300">Support SoSwapDEX on future swaps (optional)</summary>
+            <BuilderBlock />
+          </details> : null}
+          {fillExit && lastFill && <SmartExitCard suggestion={fillExit} onPrefill={(kind) => prefillExit(kind, fillExit, lastFill.symbol)} />}{shareData ? <ShareTrade data={shareData} /> : null}</div>}
         aside={previewExit && (symBuy || symSell) ? <SmartExitCard optional suggestion={previewExit} onPrefill={(kind) => prefillExit(kind, previewExit, (symBuy || symSell)!.name)} /> : undefined}
-        preflight={runPreflight} onRefreshQuote={onRefreshQuote} blocked={S.orderInFlight}
+        preflight={runPreflight} onRefreshQuote={onRefreshQuote} blocked={S.orderInFlight || ctaDisabled || !S.keyValid || !q || q.loading || !!bookErr}
         check={safety ?? undefined} ack={guard?.verdict === 'risky' || safety?.grade === 'avoid' ? 'I understand this trade is flagged Risky and I want to continue.' : undefined}
         warn={q && q.legsN > 1 ? 'This swap uses two market orders via USDC. If the second one fails, you keep the USDC from the first.' : undefined}
-        receipt={q && receipt ? <CostReceipt pay={`${amount} ${fromKey}`} get={`${num(q.out, 8)} ${toKey}`} total={usd(receipt.totalUsd, 3)} totalPct={receipt.pct} notes={receipt.notes}
+        receipt={q && receipt ? <CostReceipt pay={`${q.pay} ${fromKey}`} get={`${num(q.out, 8)} ${toKey}`} total={usd(receipt.totalUsd, 3)} totalPct={receipt.pct} notes={receipt.notes}
           lines={[
             { k: 'Price impact', sub: 'vs best price', v: usd(receipt.impactUsd, 3) },
             { k: 'SoDEX trading fee', v: usd(q.feeUsd, 3) },
@@ -3144,9 +3151,11 @@ function PairHeader({ sym }: { sym?: Sym }) {
 function SwapView() {
   const S = useS();
   const sym = S.symByName[S.selected] ?? S.syms[0];
+  // A prefilled market swap must not disappear into the saved limit-order layout.
+  const openMarket = useRef(!!swapFill.from || !!swapIntent.focus || !!swapIntent.side);
   const [adv, setAdv] = useState(false);
   const [picked, setPicked] = useState<number | null>(null);
-  useEffect(() => { setAdv(lsGet<boolean>('soswap.showAdvanced', false)); }, []);
+  useEffect(() => { if (!openMarket.current) setAdv(lsGet<boolean>('soswap.showAdvanced', false)); }, []);
   const setAdvanced = (on: boolean) => { setAdv(on); lsSet('soswap.showAdvanced', on); };
   useEffect(() => { if (!S.symByName[S.selected] && S.syms.length) S.setSelected(S.symByName['vBTC_vUSDC'] ? 'vBTC_vUSDC' : S.syms[0].name); }, [S.syms]); // eslint-disable-line react-hooks/exhaustive-deps
   const { books } = useBooks(adv && sym ? [sym.name] : [], 1500, 20);
@@ -3168,7 +3177,7 @@ function SwapView() {
 
   return (
     <div className="mx-auto max-w-[920px]">
-      <PageTitle icon={<ArrowDownUp className="h-7 w-7" />} title="Swap" sub="Trade tokens on SoDEX mainnet with your own wallet." right={<SpotPerpsSwitch value="spot" />} />
+      <PageTitle icon={<ArrowDownUp className="h-7 w-7" />} title="Swap" sub={`Trade tokens on SoDEX ${NETS[S.net].label} with your own wallet.`} right={<SpotPerpsSwitch value="spot" />} />
       {moved && <div className="mb-4 rounded-2xl border border-white/[0.07] bg-black/30 px-4 py-3"><MoveNewsLine item={moved} /></div>}
       {!adv && <Card glow className="p-3 sm:p-4"><SwapPanel /></Card>}
       {!adv && <div className="mt-4"><Onboarding /></div>}
@@ -3201,8 +3210,8 @@ function Onboarding() {
     { done: !!S.wallet, label: 'Connect your wallet', sub: 'Shares your address only', act: () => S.setUi('connect', true) },
     { done: !!S.accountID, label: 'Fund your SoDEX account', sub: 'Deposit on sodex.com (BTC, ETH, SOL, USDC…)', act: () => window.open(SODEX_SITE, '_blank') },
     { done: S.keyValid, label: 'Enable trading', sub: 'One signature, key stays in this tab', act: () => S.setUi('key', true) },
-    ...(S.builder.enabled ? [{ done: S.builder.active, label: 'Approve the SoSwapDEX fee', sub: `One signature, max ${bpText(S.builder.fee)} per fill. Optional, revocable`, act: () => { if (!S.accountID) { S.toast('err', 'Fund your SoDEX account first.'); return; } S.builder.approve().then((r) => S.toast('ok', r === 'already' ? FEE_APPROVAL_ALREADY : 'SoSwapDEX fee approved.')).catch((e: any) => S.toast('err', userFacingError(e, 'Could not approve.'))); } }] : []),
-    { done: swapped, label: 'Make your first swap', sub: 'Pick a pair, preview the route, sign in your wallet', act: () => S.setView('swap') },
+    ...(S.builder.enabled && S.accountID && !swapped ? [{ done: S.builder.active, label: 'Approve the SoSwapDEX fee', sub: `One signature, max ${bpText(S.builder.fee)} per fill. Optional, revocable`, act: () => { if (!S.accountID) { S.toast('err', 'Fund your SoDEX account first.'); return; } S.builder.approve().then((r) => S.toast('ok', r === 'already' ? FEE_APPROVAL_ALREADY : 'SoSwapDEX fee approved.')).catch((e: any) => S.toast('err', userFacingError(e, 'Could not approve.'))); } }] : []),
+    { done: swapped, label: 'Make your first swap', sub: 'Pick a pair, preview the route and confirm', act: () => S.setView('swap') },
   ];
   if (steps.every((s) => s.done)) return null;
   return (
@@ -3213,11 +3222,12 @@ function Onboarding() {
           <li key={i}>
             <button onClick={s.act} disabled={s.done} className="flex w-full items-center gap-3 rounded-xl border border-white/[0.06] bg-black/20 p-3 text-left transition hover:bg-white/[0.04] disabled:opacity-60">
               <span className={cx('grid h-6 w-6 shrink-0 place-items-center rounded-full text-xs font-bold', s.done ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/[0.08] text-zinc-300')}>{s.done ? <Check className="h-3.5 w-3.5" /> : i + 1}</span>
-              <span className="min-w-0"><span className="block text-sm font-medium text-zinc-100">{s.label}</span><span className="block text-[11px] text-zinc-500">{s.sub}</span></span>
+              <span className="min-w-0"><span className="block text-sm font-medium text-zinc-100">{s.label}</span><span className="block text-[11px] text-zinc-400">{s.sub}</span></span>
             </button>
           </li>
         ))}
       </ol>
+      <ReferralLink />
     </Card>
   );
 }
@@ -3724,70 +3734,117 @@ function Watchlist() {
   );
 }
 
-const HERO_EASE = [0.16, 1, 0.3, 1] as const;
-const heroParent = { hidden: {}, show: { transition: { staggerChildren: 0.07, delayChildren: 0.05 } } };
-const heroChild = { hidden: { opacity: 0, y: 18 }, show: { opacity: 1, y: 0, transition: { duration: 0.7, ease: HERO_EASE } } };
-
 function HomeView() {
   const S = useS();
-  const reduce = useReducedMotion();
-  const tiles = [
-    { icon: <Layers className="h-5 w-5" />, t: 'SoDEX Mainnet', s: 'Real markets and live routes' },
-    { icon: <Wallet className="h-5 w-5" />, t: 'Your wallet', s: 'You sign every order' },
-    { icon: <LineChart className="h-5 w-5" />, t: 'Preview first', s: 'See the route and full cost' },
-    { icon: <ShieldCheck className="h-5 w-5" />, t: 'No seed phrase', s: 'We never ask for it' },
-  ];
+  const [from, setFrom] = useState('USDC');
+  const [to, setTo] = useState('ETH');
+  const [amount, setAmount] = useState('100');
+  const [picker, setPicker] = useState<'from' | 'to' | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const a = S.assetByKey[from], b = S.assetByKey[to];
+  const legs = [a?.symbol, b?.symbol].flatMap(s => s ? [s.name] : []);
+  const { books, err, refreshing, refreshNow, updatedAt } = useBooks(legs, 8000, 40);
+  const amt = Number(amount);
+  const q = a && b ? quoteSwap(a, b, amt, books) : null;
+  const expired = updatedAt > 0 && Date.now() - updatedAt > 25000;
+  const unavailable = !!err || expired || (!!S.marketErr && !a);
+  const message = !(amt > 0) ? 'Enter an amount'
+    : unavailable ? 'Quote unavailable. Refresh to try again.'
+    : !S.marketLoading && (!a || !b) ? 'Select a token listed on this network.'
+    : a?.symbol?.halted || b?.symbol?.halted ? 'This market is paused.'
+    : !q || q.loading ? 'Getting a quote from SoDEX…'
+    : q.belowQty ? `Minimum quantity is ${a.symbol?.marketMinQty} ${from}.`
+    : q.short ? 'Not enough liquidity for this amount.'
+    : q.belowMin ? `Minimum order ≈ ${q.minNotional} USDC per leg.`
+    : !q.out ? 'No output available at this amount.'
+    : '';
+  const fee = approvedRate(S.builder.fee, S.builder.approvedFee);
+  const live = q && !message ? q : null;
+  const price = (asset: Asset | undefined) => asset?.isQuote ? 1 : asset?.symbol && !S.marketErr ? S.tickers[asset.symbol.name]?.last : 0;
+  const equivalent = (quantity: number, asset?: Asset) => {
+    const p = price(asset);
+    return p && quantity > 0 ? '≈ ' + usd(quantity * p) : '—';
+  };
+  const rate = live ? (a.isQuote ? `1 ${to} ≈ ${px(live.pay / live.out)} ${from}` : `1 ${from} ≈ ${px(live.out / live.pay)} ${to}`) : '';
+  const costs = live && estimatedCosts(live, fee);
+  const reverse = () => {
+    setFrom(to); setTo(from);
+    setAmount(live ? fixedStr(live.out, b.isQuote ? 6 : Math.min(12, b.symbol?.qtyPrec ?? 8)) : '');
+  };
+  const preview = () => {
+    if (!live) return;
+    const sym = b.symbol ?? a.symbol;
+    if (!sym) return;
+    S.setSelected(sym.name);
+    Object.assign(swapFill, { from, to, amount });
+    if (S.net === 'mainnet') countEvent('Home preview');
+    S.setView('swap');
+  };
+  const markets = ['BTC', 'ETH', 'SOL', 'LINK'].flatMap(base => {
+    const sym = S.assetByKey[base]?.symbol;
+    if (!sym || sym.halted) return [];
+    const t = S.tickers[sym.name];
+    return [{ name: sym.name, base, saved: S.favs.includes(sym.name), change: t?.last ? t.changePct : undefined,
+      price: t?.last ? usd(t.last, t.last >= 100 ? 2 : 4) : '—' }];
+  });
   return (
-    <div className="relative">
-      <div className="grid items-center gap-4 md:grid-cols-[1.05fr_1fr] md:gap-8">
-        <motion.div variants={heroParent} initial={reduce ? false : 'hidden'} animate="show">
-          <motion.span variants={heroChild} className="inline-flex items-center gap-2 rounded-lg border border-orange-500/30 bg-orange-500/[0.07] px-3 py-1.5 text-xs font-medium text-zinc-200"><Logo size={16} glow={false} />Powered by SoDEX Mainnet</motion.span>
-          <motion.h1 variants={heroChild} className="mt-5 text-6xl font-extrabold leading-none tracking-tight text-zinc-50 sm:text-7xl">So<span className="bg-gradient-to-b from-orange-300 to-orange-600 bg-clip-text text-transparent">SwapDEX</span></motion.h1>
-          <motion.p variants={heroChild} className="mt-4 text-2xl font-bold text-zinc-50">Swap on SoDEX mainnet.</motion.p>
-          <motion.p variants={heroChild} className="mt-2 max-w-md text-lg leading-snug text-zinc-300">Live routes, a preview before you sign, your wallet.</motion.p>
-          <motion.div variants={heroChild} className="mt-6 flex flex-wrap gap-3">
-            <Button variant="primary" size="lg" className="!rounded-lg" onClick={() => S.setView('swap')}>Start swapping<ArrowUpRight className="h-4 w-4" /></Button>
-            <Button size="lg" className="!rounded-lg !border-orange-500/40" onClick={() => S.setView('markets')}>View markets</Button>
-            <InstallButton className="!h-12 !rounded-lg !px-4 !text-sm" />
-          </motion.div>
-        </motion.div>
-        <motion.div
-          className="relative mx-auto w-full max-w-[300px] md:max-w-[400px]"
-          initial={reduce ? false : { opacity: 0, scale: 0.92 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.9, delay: 0.15, ease: HERO_EASE }}
-        >
-          <HeroOrbit><Logo size={150} /></HeroOrbit>
-        </motion.div>
+    <div className="home-content">
+      <section className="home-intro" aria-labelledby="intro-title">
+        <MarketFlow />
+        <div className="intro-copy">
+          <a className="intro-badge" href={SODEX_SITE} target="_blank" rel="noopener noreferrer"><Layers size={15}/> Powered by SoDEX <ArrowUpRight size={13}/></a>
+          <h1 id="intro-title">Swap smarter.<br/><span>See every cost.</span></h1>
+          <p>Check live routes, fees and price impact before you trade. Stay in control of your wallet.</p>
+          <div className="intro-actions">
+            <button type="button" className="intro-markets" onClick={() => S.setView('markets')}>Explore markets <ArrowUpRight size={18}/></button>
+            <button type="button" className="intro-guide" onClick={() => S.setView('guide')}><span><Play fill="currentColor" size={11}/></span>How it works</button>
+          </div>
+        </div>
+        <SwapPreview extraFee={fee > 0} from={from} to={to} amount={amount} output={live ? num(live.out, 8) : '—'}
+          payValue={equivalent(amt, a)} receiveValue={equivalent(live?.out ?? 0, b)}
+          message={message} canRetry={unavailable && amt > 0} refreshing={refreshing}
+          rate={rate} costs={live && costs ? [
+            { label: 'Route', value: live.route.join(' → ') },
+            ...(live.pay !== amt ? [{ label: 'Rounded payment', value: `${live.pay} ${from}` }] : []),
+            { label: 'SoDEX trading fee', value: usd(live.feeUsd, 4) },
+            ...(fee ? [{ label: 'Additional app fee', value: usd(costs.appFee, 4) }] : []),
+            { label: 'Price impact', value: live.impact.toFixed(3) + '%' },
+            { label: 'Estimated total cost', value: usd(costs.totalUsd, 4) },
+          ] : []}
+          inputRef={input} Token={TokenIcon} onAmount={setAmount} onPick={setPicker}
+          onReverse={reverse} onRefresh={() => { if (!a || !b) S.reloadMarkets(); else void refreshNow(); }}
+          onSettings={() => S.setUi('settings', true)} onPreview={preview}/>
+      </section>
+      <AssetPicker open={!!picker} current={picker === 'from' ? from : to} onClose={() => setPicker(null)}
+        onPick={asset => {
+          if (asset.key === (picker === 'from' ? to : from)) reverse();
+          else if (picker === 'from') { if (asset.key !== from) setAmount(''); setFrom(asset.key); }
+          else setTo(asset.key);
+        }} />
+      <MarketPulse rows={markets} net={S.net} Token={TokenIcon} failed={!!S.marketErr} loading={S.marketLoading}
+        fetchPrices={fetchKlines} onRetry={S.reloadMarkets} onMore={() => S.setView('markets')} onSave={S.toggleFav}
+        onSelect={base => {
+          if (from !== 'USDC') setAmount('100');
+          setFrom('USDC'); setTo(base);
+          if (S.net === 'mainnet') countEvent('Market selected');
+          input.current?.focus({ preventScroll: true });
+          input.current?.select();
+          input.current?.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+        }} />
+      <div className="home-extra">
+        {S.favs.length > 0 && <Watchlist />}
+        <DailyBrief />
+        <div className="home-start">
+          <div>
+            <h2>Before your first trade</h2>
+            <p>Explore quotes without connecting a wallet. When you’re ready, connect to SoDEX and review the route and estimated costs.</p>
+            <p>Enabling trading creates a key in this tab. It signs orders you confirm without another wallet pop-up. {S.net === 'mainnet' ? 'Mainnet trades use real funds and can lose money.' : 'You’re on Testnet.'}</p>
+            <InstallButton className="mt-4" />
+          </div>
+          <Onboarding />
+        </div>
+        <EcosystemExplorer onNavigate={S.setView} />
       </div>
-
-      <DailyBrief />
-      <EcosystemExplorer onNavigate={(destination) => S.setView(destination)} />
-
-      <Reveal className="mt-8">
-        <div className="mb-3 flex items-baseline justify-between gap-3">
-          <h2 className="text-base font-semibold text-zinc-100">Built so you stay in control</h2>
-          <span className="hidden text-xs text-zinc-500 sm:inline">Funds stay in your SoDEX account</span>
-        </div>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {tiles.map((t, i) => (
-            <AnimatedCard key={t.t} delay={0.06 * i} className="ss-feature rounded-2xl border border-white/[0.07] bg-[#0b0a0c]/90 p-4">
-              <div className="ss-feature-ico mb-3 grid h-10 w-10 place-items-center rounded-xl border border-orange-500/25 bg-orange-500/[0.08] text-orange-300">{t.icon}</div>
-              <div className="text-sm font-semibold text-zinc-100">{t.t}</div><div className="mt-0.5 text-[12px] leading-snug text-zinc-500">{t.s}</div>
-            </AnimatedCard>
-          ))}
-        </div>
-      </Reveal>
-
-      <Reveal className="mt-6"><div className="grid gap-3 md:grid-cols-[1fr_1.2fr]">
-        <Card className="p-4">
-          <div className="text-sm font-semibold text-zinc-100">Check before you swap</div>
-          <p className="mt-2 text-sm leading-relaxed text-zinc-400">SoSwapDEX checks the live SoDEX order book before every spot trade and shows the real cost, slippage and risk. Then you sign each order yourself. Funds stay in your SoDEX account; we never hold them or ask for a seed phrase.</p>
-          <p className="mt-2 text-xs text-zinc-500">You need a wallet and a funded SoDEX account. Trading runs on <b className="text-orange-300">Mainnet</b> with real funds, so start small.</p>
-        </Card>
-        <Onboarding />
-      </div></Reveal>
-      <Reveal className="mt-3"><Watchlist /></Reveal>
     </div>
   );
 }
@@ -7044,19 +7101,26 @@ function usePerpMarkets(net: Net) {
 }
 function usePerpAcct(net: Net, address?: string) {
   const [acct, setAcct] = useState<PerpAcct | null>(null);
-  const [builderFee, setBuilderFee] = useState(0);
-  const [builderLoaded, setBuilderLoaded] = useState(false);
+  const owner = net + ':' + address;
+  const [approval, setApproval] = useState<{owner: string; rate: number}>();
+  const builderLoaded = approval?.owner === owner;
+  const builderFee = builderLoaded ? approvedRate(BUILDER_FEE, approval?.rate) : 0;
+  const request = useRef(0);
   const reloadBuilder = useCallback(async () => {
     if (!BUILDER_ID || !address) return 0;
-    try { const f = await fetchPerpBuilderFee(net, address); setBuilderFee(f); setBuilderLoaded(true); return f; } catch { return 0; }
-  }, [net, address]);
+    const id = ++request.current;
+    const rate = await fetchPerpBuilderFee(net, address).catch(() => 0);
+    if (id !== request.current) return 0;
+    setApproval({owner, rate});
+    return rate;
+  }, [net, address, owner]);
   const load = useCallback(async () => { if (!address) { setAcct(null); return; } try { setAcct(await fetchPerpAcct(net, address)); } catch { /* keep last */ } }, [net, address]);
   useEffect(() => {
     if (!address) { setAcct(null); return; }
     load(); const id = setInterval(load, 6000);
-    setBuilderFee(0); setBuilderLoaded(false);
+    setApproval(undefined);
     reloadBuilder();
-    return () => clearInterval(id);
+    return () => { ++request.current; clearInterval(id); };
   }, [net, address, load, reloadBuilder]);
   return { acct, reload: load, builderFee, builderLoaded, reloadBuilder };
 }
@@ -7190,7 +7254,8 @@ function PerpOrderForm({ sym, t, acct, form, setForm, risk, setRisk, reload, bui
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feeBusy, setFeeBusy] = useState(false);
-  const [feeUnsupported, setFeeUnsupported] = useState(false); // approval was signed but SoDEX did not list it for perps: do not trap the user
+  const [feeSkipped, setFeeSkipped] = useState(false);
+  useEffect(() => setFeeSkipped(false), [S.net, S.wallet?.address]);
   const set = (p: Partial<PerpForm>) => setForm((c) => ({ ...c, ...p }));
   const levMax = maxLeverageFor(sym.maxLev, sym.tiers);
   useEffect(() => { if (form.lev > levMax) set({ lev: levMax }); }, [levMax]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -7217,18 +7282,18 @@ function PerpOrderForm({ sym, t, acct, form, setForm, risk, setRisk, reload, bui
   if (dailyHit && !form.reduceOnly) issues.push(`Daily loss limit reached (${risk.dailyPct}%). Only closing trades are allowed today.`);
   if (tooMany) issues.push(`You already have ${openCount} open positions (your limit is ${risk.maxOpen}).`);
   if (form.tpsl && form.reduceOnly) issues.push('TP/SL cannot be attached to a reduce-only order.');
-  // The app fee must be approved (one signature, revocable) before the first live order. Status is read from SoDEX, never assumed.
-  const feeNeeded = BUILDER_ID > 0 && builderLoaded && builderFee <= 0 && !feeUnsupported;
+  // Users may explicitly skip the optional fee even when approvals are available.
+  const feeNeeded = BUILDER_ID > 0 && builderLoaded && builderFee <= 0 && !feeSkipped && !form.reduceOnly;
   const approveFee = async () => {
     setFeeBusy(true);
     try {
       const r = await S.builder.approve(acct?.aid ?? undefined, 'perps');
       const f = await reloadBuilder();
       if (f > 0) S.toast('ok', r === 'already' ? 'SoSwapDEX fee is already approved. You can place your order now.' : 'SoSwapDEX fee approved. You can place your order now.');
-      else { setFeeUnsupported(true); S.toast('info', 'Approval sent, but SoDEX has not listed it for Perps yet. You can still trade.'); }
+      else { setFeeSkipped(true); S.toast('info', 'Approval sent, but SoDEX has not listed it for Perps yet. You can still trade.'); }
     } catch (e: any) {
       if (isUserRejected(e)) S.toast('err', 'Approval cancelled. Nothing was signed.');
-      else { setFeeUnsupported(true); S.toast('info', 'The fee approval is not available right now, so you can trade without it. Nothing was charged.'); } // a SoDEX-side refusal must never lock a user out of trading
+      else { setFeeSkipped(true); S.toast('info', 'The fee approval is not available right now, so you can trade without it. Nothing was charged.'); } // a SoDEX-side refusal must never lock a user out of trading
     }
     finally { setFeeBusy(false); }
   };
@@ -7236,7 +7301,7 @@ function PerpOrderForm({ sym, t, acct, form, setForm, risk, setRisk, reload, bui
 
   const submit = async () => {
     if (!S.wallet || !S.key || !acct?.aid) return;
-    if (feeNeeded) { setConfirm(false); return; }
+    if (feeNeeded || (BUILDER_ID && !builderLoaded && !form.reduceOnly)) { setConfirm(false); return; }
     setBusy(true);
     try {
       const want = Math.max(1, Math.min(levMax, Math.round(form.lev)));
@@ -7310,10 +7375,12 @@ function PerpOrderForm({ sym, t, acct, form, setForm, risk, setRisk, reload, bui
         ) : needWallet ? <Button variant="primary" className="w-full" onClick={() => S.setUi('connect', true)}><Wallet className="h-4 w-4" />Connect wallet</Button>
           : noAcct ? <Notice tone="info">Fund your SoDEX Perps account first, then come back here.</Notice>
           : needKey ? <Button variant="primary" className="w-full" onClick={() => S.setUi('key', true)}><KeyRound className="h-4 w-4" />Enable trading</Button>
+          : BUILDER_ID > 0 && !builderLoaded && !form.reduceOnly ? <Button disabled loading className="w-full">Checking fees…</Button>
           : feeNeeded ? (
             <div className="space-y-2">
-              <Notice tone="info">SoSwapDEX charges up to {bpText(BUILDER_FEE)} of each filled order. You approve this once with a wallet signature, and you can revoke it any time in Settings. Nothing is charged until you trade.</Notice>
-              <Button variant="primary" size="lg" className="w-full" loading={feeBusy} onClick={approveFee}><ShieldCheck className="h-4 w-4" />Approve fee to trade Perps</Button>
+              <Notice tone="info">Optional support for SoSwapDEX costs up to {bpText(BUILDER_FEE)} per fill in addition to exchange fees. You can skip this step.</Notice>
+              <Button variant="primary" size="lg" className="w-full" loading={feeBusy} onClick={approveFee}><ShieldCheck className="h-4 w-4" />Approve optional fee</Button>
+              <Button className="w-full" disabled={feeBusy} onClick={() => setFeeSkipped(true)}>Continue without app fee</Button>
             </div>
           )
           : <Button variant={isLong ? 'success' : 'danger'} size="lg" className="w-full" disabled={!ready} onClick={() => setConfirm(true)}>{isLong ? 'Review long' : 'Review short'}</Button>}
@@ -7565,8 +7632,8 @@ const NAV: { id: View; label: string; icon: React.ReactNode }[] = [
 function NetPill() {
   const S = useS();
   return (
-    <button onClick={() => S.setUi('settings', true)} className="ss-btn inline-flex h-8 items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11px] font-medium text-zinc-100 hover:bg-white/[0.08] sm:px-3" aria-label={`Network settings, SoDEX ${NETS[S.net].label}`}>
-      <span className={cx('h-1.5 w-1.5 rounded-full', S.marketErr ? 'bg-rose-500' : 'bg-emerald-400')} /><span className={S.net === 'mainnet' ? 'hidden sm:inline' : ''}>SoDEX {NETS[S.net].label}</span>
+    <button onClick={() => S.setUi('settings', true)} className="site-network" aria-label={`Network settings, SoDEX ${NETS[S.net].label}`}>
+      <span className={cx('h-1.5 w-1.5 rounded-full', S.marketErr ? 'bg-rose-500' : S.lastTick ? 'bg-emerald-400' : 'bg-amber-400')} /><span className={S.net === 'mainnet' ? 'hidden sm:inline' : ''}>{NETS[S.net].label}</span><ChevronDown size={14}/>
     </button>
   );
 }
@@ -7574,7 +7641,7 @@ function NetPill() {
 function WalletButton() {
   const S = useS();
   const [open, setOpen] = useState(false);
-  if (!S.wallet) return <Button variant="primary" size="sm" className="!h-8 !rounded-lg" onClick={() => S.setUi('connect', true)}>Connect Wallet</Button>;
+  if (!S.wallet) return <Button variant="primary" size="sm" className="site-connect" onClick={() => S.setUi('connect', true)}><Wallet size={16}/>Connect wallet</Button>;
   const item = 'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] text-zinc-200 hover:bg-white/[0.06]';
   return (
     <div className="relative">
@@ -7593,6 +7660,55 @@ function WalletButton() {
         </>
       )}
     </div>
+  );
+}
+
+function Header() {
+  const S = useS();
+  const [expanded, setExpanded] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!expanded) return;
+    const outside = (e: Event) => { if (!popup.current?.contains(e.target as Node)) setExpanded(false); };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setExpanded(false); trigger.current?.focus(); }
+    };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [expanded]);
+  const open = (id: View) => { setExpanded(false); S.setView(id); };
+  const navLink = (item: (typeof NAV)[number]) => (
+    <button type="button" key={item.id} aria-current={item.id === S.view ? 'page' : undefined} onClick={() => open(item.id)}>
+      {item.icon}{item.label}
+    </button>
+  );
+  return (
+    <header className="ss-header site-header">
+      <div className="site-bar">
+        <button className="site-logo" onClick={() => open('home')} aria-label="SoSwapDEX home"><Logo size={40} glow={false} /><Wordmark /></button>
+        <nav aria-label="Primary" className="site-tabs">{NAV.slice(0, 5).map(navLink)}</nav>
+        <div className="site-more" ref={popup}>
+          <button className="site-toggle" ref={trigger} aria-expanded={expanded} aria-label="More navigation" onClick={() => setExpanded(!expanded)}>
+            <span>More <ChevronDown size={15}/></span>{expanded ? <X size={22}/> : <Menu size={22}/>}
+          </button>
+          {expanded && <nav className="site-popup ss-fade" aria-label="More">
+            <div>{NAV.slice(0, 5).map(navLink)}</div>
+            {NAV.slice(5).map(navLink)}
+            <button type="button" onClick={() => { setExpanded(false); window.dispatchEvent(new Event('soswap:open-assistant')); }}><Bot size={18} />SoSwapDEX AI</button>
+            {navLink({id: 'portfolio', label: 'Portfolio', icon: <History size={18}/>})}
+            <button type="button" onClick={() => { setExpanded(false); S.setUi('settings', true); }}><Settings size={18} />Settings</button>
+          </nav>}
+        </div>
+        <div className="site-account"><NetPill /><WalletButton /></div>
+      </div>
+    </header>
   );
 }
 
@@ -7620,37 +7736,11 @@ function Shell() {
   }, [view]);
   const Page = { home: HomeView, swap: SwapView, perps: PerpsView, markets: MarketsHub, cross: CrossChainView, bots: BotsView, skills: SkillsView, guide: GuideView, portfolio: PortfolioView, wealth: WealthView }[view];
   return (
-    <div className="relative min-h-screen overflow-x-hidden font-sans text-zinc-200">
+    <div className="site-shell relative min-h-screen overflow-x-clip font-sans text-zinc-200" data-home={view === 'home'}>
       <div aria-hidden className="ss-bg"><div className="ss-bg-grid" /><div className="ss-bg-grain" /></div>
 
       {S.navPending && <div aria-hidden className="ss-navbar" />}
-      <header className="ss-header sticky top-0 z-40 border-b border-white/[0.06]">
-        <div className="mx-auto flex max-w-[1180px] items-center gap-4 px-4 py-2.5">
-          <button onClick={() => S.setView('home')} className="flex items-center gap-2" aria-label="SoSwapDEX home"><Logo size={32} /><Wordmark /></button>
-          <LayoutGroup id="nav-d">
-            <nav aria-label="Primary" className="ml-4 hidden items-center gap-1 md:flex">
-              {NAV.filter((n) => n.id !== 'home').map((n) => (
-                <button key={n.id} onClick={() => S.setView(n.id)} aria-current={view === n.id ? 'page' : undefined}
-                  className={cx('relative px-3 py-2 text-[13px] font-medium transition-colors duration-150', view === n.id ? 'text-orange-400' : 'text-zinc-300 hover:text-zinc-50')}>
-                  {n.label}{view === n.id && <motion.span layoutId="nav-ul" transition={{ type: 'spring', stiffness: 500, damping: 38 }} className="absolute inset-x-3 -bottom-[11px] h-0.5 rounded bg-orange-500 shadow-[0_0_10px_rgba(249,115,22,0.9)]" />}
-                </button>
-              ))}
-            </nav>
-          </LayoutGroup>
-          <div className="ml-auto flex items-center gap-2"><NetPill /><WalletButton /></div>
-        </div>
-        <LayoutGroup id="nav-m">
-          <nav aria-label="Primary mobile" className="mx-auto flex max-w-[1180px] justify-between gap-0.5 overflow-x-auto px-2 pb-1 md:hidden">
-            {NAV.map((n) => (
-              <button key={n.id} onClick={() => S.setView(n.id)} aria-current={view === n.id ? 'page' : undefined}
-                className={cx('relative flex min-h-[48px] min-w-[52px] flex-1 flex-col items-center justify-center gap-0.5 whitespace-nowrap px-1 pb-2 pt-1 text-[10px] font-medium transition-colors duration-150 active:scale-95', view === n.id ? 'text-orange-400' : 'text-zinc-400')}>
-                {n.icon}{n.label}
-                {view === n.id && <motion.span layoutId="nav-ul-m" transition={{ type: 'spring', stiffness: 500, damping: 38 }} className="absolute inset-x-2 bottom-0 h-0.5 rounded bg-orange-500 shadow-[0_0_8px_rgba(249,115,22,0.9)]" />}
-              </button>
-            ))}
-          </nav>
-        </LayoutGroup>
-      </header>
+      <Header />
 
       <main className="relative z-10 mx-auto min-h-[70vh] max-w-[1180px] px-4 pb-28 pt-6 sm:pb-10">
         <MotionPage key={view}><ViewBoundary resetKey={view} onHome={() => S.setView('home')}><Page /></ViewBoundary></MotionPage>

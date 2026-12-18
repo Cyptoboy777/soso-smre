@@ -1,5 +1,7 @@
 import type { Metadata, Viewport } from 'next';
+import '@fontsource-variable/geist';
 import './globals.css';
+import './home.css';
 import SoSwapAI from '@/components/SoSwapAI';
 import { PwaBoot } from '@/components/Pwa';
 import { Analytics } from '@vercel/analytics/next';
@@ -7,7 +9,7 @@ import { Analytics } from '@vercel/analytics/next';
 export const metadata: Metadata = {
   metadataBase: new URL('https://soswapdex.xyz'),
   title: 'SoSwapDEX — Trade, Wealth & Rewards on SoDEX',
-  description: 'Explore SoDEX spot and perpetual markets, track SoPoints, and claim Blind Box rewards. Non-custodial: you sign every order in your own wallet.',
+  description: 'Explore SoDEX spot and perpetual markets, track SoPoints, and claim Blind Box rewards. Preview fees and price impact before confirming a trade.',
   applicationName: 'SoSwapDEX',
   appleWebApp: { capable: true, title: 'SoSwapDEX', statusBarStyle: 'black-translucent' },
   icons: { icon: '/icons/icon-192.png', apple: '/icons/apple-touch-icon.png' },
