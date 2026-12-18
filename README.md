@@ -11,7 +11,13 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 | **Guide demo** | https://youtu.be/uuOAIz47hjU |
 | **Builder Race** | https://www.buildsoso.xyz (builder ID `2674`) |
 | **Stack** | Next.js 16 (App Router) · React 19 · Tailwind · framer-motion · TypeScript · deploys to Vercel from `main` |
-| **Checks** | 197 unit tests (`npm test`), `tsc --noEmit`, production build, browser checks at 390px and 1280px |
+| **Checks** | 208 unit tests (`npm test`), `tsc --noEmit`, production build, browser checks from 320px to 1440px |
+
+## Trading desk and Pro Lab
+
+[Open the desk](https://soswapdex.xyz/) to inspect an interactive chart, set alerts, save markets and review a quote. Ctrl K or Command K searches markets and tools. [Pro Lab](https://soswapdex.xyz/?view=pro) compares up to five markets and exports aligned return histories.
+
+Read the [operator guide](docs/trading-desk.md) for optional builder fees, referral links, sponsor placements, expiring Pro passes and conversion events. The research preview is free by default. Paid passes use manual fulfillment after the seller confirms payment.
 
 ## Why it is different
 
@@ -30,7 +36,7 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 - **Perps (futures):** market list with live mark, funding and open interest; AI-free risk setup (side, entry, stop, target, size, leverage) with a *Good to go / Wait / Risky* verdict; order preview with margin, fees and estimated liquidation; open, close, cancel; **Edit TP/SL** on an open position; daily-loss cap and max-open-positions limits; liquidation must be at least 2x further than the stop; leverage hard-capped at 10x (default 2x).
 - **Cross-Chain:** add funds from another chain or withdraw to one. You sign every route transaction. Quotes are estimates.
 - **Bots (drafts):** DCA, Grid and Signal dry-run previews with backtests on real candles and real fees. They never send orders.
-- **Portfolio and Home:** balances, positions, a *Get started* checklist, a local watchlist with price, 24h change, Trade button and alert bell.
+- **Portfolio and Desk:** balances, positions, a *Get started* checklist, a local watchlist with price, 24h change, Trade button and alert bell.
 
 ### Wealth and SoDEX Rewards
 - **Wealth hub** (own tab) connects to the SoDEX Rewards APIs: sign in with a wallet message (`auth/nonce` + `auth/verify`, no gas, no funds move), then see your **SoPoints** summary and this week's info, and your **Blind Box** treasures.
@@ -92,7 +98,7 @@ SoSwapDEX is a non-custodial trading interface for **SoDEX mainnet** (spot and p
 npm install
 cp .env.example .env.local   # fill in the values
 npm run dev                  # http://localhost:3000
-npm test                     # 197 unit tests
+npm test                     # 208 unit tests
 npx tsc --noEmit
 ```
 

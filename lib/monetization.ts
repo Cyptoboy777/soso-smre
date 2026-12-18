@@ -24,3 +24,8 @@ export function referralUrl(value?: string): string {
     return url.href;
   } catch { return ''; }
 }
+
+/** Perps allow at most 0.2% (200 units), even when Spot requests more. */
+export function perpsRate(fee: number) {
+  return Number.isSafeInteger(fee) && fee > 0 ? Math.min(fee, 200) : 0;
+}

@@ -16,7 +16,12 @@
  * Server routes (app/api): /api/sodex (gateway pass-through), /api/soso (SoSoValue, key stays server-side), /api/assistant, /api/route (cross-chain quotes; Relay key stays server-side, LI.FI is the no-key fallback).
  */
 
+import dynamic from 'next/dynamic';
 import MarketFlow from '@/components/motion/MarketFlow';
+import DeskChart from '@/components/DeskChart';
+import { ShareMarket, Sponsor } from '@/components/DeskGrowth';
+import { Gem, LayoutDashboard, PanelTop, Users, ArrowRight as DeskArrow } from 'lucide-react';
+import { WINDOWS, type WindowKey } from '@/lib/desk';
 import MarketPulse from '@/components/MarketPulse';
 import SwapPreview from '@/components/SwapPreview';
 import { TokenMark, featuredTokens } from '@/components/TokenMark';
@@ -29,7 +34,7 @@ import Reveal from '@/components/motion/Reveal';
 import SwapFeedback from '@/components/motion/SwapFeedback';
 import CountUp from '@/components/motion/CountUp';
 import { quoteSwap, estimatedCosts, SECOND_LEG_FRACTION, type SwapBooks } from '@/lib/spot-quote';
-import { builderConfig, approvedRate, referralUrl } from '@/lib/monetization';
+import { builderConfig, approvedRate, referralUrl, perpsRate } from '@/lib/monetization';
 import { countEvent } from '@/lib/events';
 import SuccessMark from '@/components/motion/SuccessMark';
 import QuoteRefreshRing from '@/components/motion/QuoteRefreshRing';
@@ -768,7 +773,7 @@ async function registerApiKey(net: Net, o: {
 
 /* ═════════════════════════ app store (context) ═════════════════════════ */
 
-type View = 'home' | 'swap' | 'perps' | 'markets' | 'cross' | 'bots' | 'skills' | 'guide' | 'portfolio' | 'wealth';
+type View = 'pro' | 'home' | 'swap' | 'perps' | 'markets' | 'cross' | 'bots' | 'skills' | 'guide' | 'portfolio' | 'wealth';
 type ToastKind = 'ok' | 'err' | 'info';
 type WalletInfo = { id: string; name: string; icon?: string; provider: any };
 type Connected = { info: WalletInfo; address: string; chainId: number };
@@ -787,7 +792,7 @@ type Store = {
   selected: string; setSelected: (s: string) => void; favs: string[]; toggleFav: (s: string) => void;
   slippage: string; setSlippage: (s: string) => void;
   deadman: boolean; setDeadman: (b: boolean) => void;
-  view: View; setView: (v: View) => void; navPending: boolean;
+  view: View; setView: (v: View, market?: string) => void; navPending: boolean;
   ui: { connect: boolean; key: boolean; settings: boolean }; setUi: (k: 'connect' | 'key' | 'settings', v: boolean) => void;
   toast: (kind: ToastKind, text: string) => void; toasts: { id: number; kind: ToastKind; text: string }[];
   place: (orders: OrderIn[]) => Promise<OrderResult[]>; cancel: (items: { symbolID: number; orderID: number }[]) => Promise<OrderResult[]>;
@@ -845,12 +850,18 @@ function useSoSwapStore(): Store {
   const [view, setViewNow] = useState<View>('home');
   // A heavy screen (charts, order books) renders in the background while the current one stays on screen, so a tab tap never shows a blank page.
   const [navPending, startNav] = useTransition();
-  const setView = useCallback((v: View) => {
+  const setView = useCallback((v: View, market?: string) => {
     const url = new URL(window.location.href);
-    if ((url.searchParams.get('view') || 'home') !== v) {
+    const changingPage = (url.searchParams.get('view') || 'home') !== v;
+    // Write both in one history mutation so the router never restores an intermediate URL.
+    if (v === 'home' && market) url.searchParams.set('market',market);
+    if (changingPage) {
       if (v === 'home') url.searchParams.delete('view');
       else url.searchParams.set('view', v);
       window.history.pushState(null, '', url);
+    } else if (v === 'home' && market) {
+      window.history.replaceState(null, '', url);
+      window.dispatchEvent(new Event('soswap:market'));
     }
     startNav(() => setViewNow(v));
   }, []);
@@ -1235,6 +1246,7 @@ function useSoSwapStore(): Store {
     if (!BUILDER_ID) throw new Error('The app fee is not configured on this deployment.');
     if (feeInFlight.current) throw new Error('A fee approval is already waiting for your wallet.');
     feeInFlight.current = true;
+    const requested = engine === 'perps' ? perpsRate(BUILDER_FEE) : BUILDER_FEE;
     const op = engine === 'spot' ? ++feeOperation.current : feeOperation.current;
     const current = () => (engine === 'perps' ? fetchPerpBuilderFee : fetchBuilderApproval)(net, wallet.address).catch(() => 0);
     const checkAccount = () => {
@@ -1243,13 +1255,13 @@ function useSoSwapStore(): Store {
     try {
       let rate = await current();
       checkAccount();
-      if (feeAlreadyApproved(rate, BUILDER_FEE)) {
+      if (feeAlreadyApproved(rate, requested)) {
         if (engine === 'spot') setApproval({owner: feeOwner, rate});
         return 'already';
       }
       let failure: ApiError | undefined;
       try {
-        await approveBuilderFee(net, { address: wallet.address, accountID: acc, builderID: BUILDER_ID, maxFeeRate: BUILDER_FEE, signTyped: walletSign });
+        await approveBuilderFee(net, { address: wallet.address, accountID: acc, builderID: BUILDER_ID, maxFeeRate: requested, signTyped: walletSign });
       } catch (e) {
         if (!(e instanceof ApiError && e.raw)) throw e;
         failure = e;
@@ -1258,7 +1270,7 @@ function useSoSwapStore(): Store {
       rate = await current();
       checkAccount();
       if (engine === 'spot') setApproval({owner: feeOwner, rate});
-      if (!feeAlreadyApproved(rate, BUILDER_FEE)) {
+      if (!feeAlreadyApproved(rate, requested)) {
         if (failure) throw new Error(feeApprovalFailure(failure.code, failure.raw, typeof location !== 'undefined' && /[?&]debug\b/.test(location.search)));
         throw new Error('SoDEX has not confirmed the fee approval yet. Check the status before trying again.');
       }
@@ -3734,6 +3746,14 @@ function Watchlist() {
   );
 }
 
+const ProLab = dynamic(() => import('@/components/ProLab'), {loading: () => <div className="desk-loading">Opening Pro Lab…</div>});
+
+function ResearchView() {
+  const S = useS();
+  return <ProLab key={S.net} net={S.net} pairs={S.syms.filter(p=>!p.halted)} failed={!!S.marketErr && !S.syms.length} reload={S.reloadMarkets} Token={TokenIcon}
+    onPick={base=>S.setView('home', base)}/>;
+}
+
 function HomeView() {
   const S = useS();
   const [from, setFrom] = useState('USDC');
@@ -3741,6 +3761,31 @@ function HomeView() {
   const [amount, setAmount] = useState('100');
   const [picker, setPicker] = useState<'from' | 'to' | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const [span, setSpan] = useState<WindowKey>('1D');
+  const [share, setShare] = useState(false);
+  const [chartPicker, setChartPicker] = useState(false);
+  const [alertOpen, setAlertOpen] = useState(false);
+  const [group, setGroup] = useState('Featured');
+  const applied = useRef('');
+  useEffect(() => {
+    const apply = () => {
+      const q = new URLSearchParams(window.location.search);
+      const market = q.get('market');
+      const range = q.get('range');
+      const key = [S.net, market, range].join('/');
+      if (!S.syms.length || applied.current === key) return;
+      applied.current = key;
+      if (range && Object.prototype.hasOwnProperty.call(WINDOWS,range)) setSpan(range as WindowKey);
+      if (market && S.syms.some(s=>s.base===market && !s.halted)) {
+        setFrom('USDC'); setTo(market); setAmount('100');
+      }
+    };
+    apply();
+    const select = () => { applied.current=''; apply(); };
+    window.addEventListener('soswap:market', select);
+    window.addEventListener('popstate', apply);
+    return ()=>{window.removeEventListener('soswap:market',select);window.removeEventListener('popstate',apply);};
+  },[S.syms,S.net]);
   const a = S.assetByKey[from], b = S.assetByKey[to];
   const legs = [a?.symbol, b?.symbol].flatMap(s => s ? [s.name] : []);
   const { books, err, refreshing, refreshNow, updatedAt } = useBooks(legs, 8000, 40);
@@ -3780,7 +3825,19 @@ function HomeView() {
     if (S.net === 'mainnet') countEvent('Home preview');
     S.setView('swap');
   };
-  const markets = ['BTC', 'ETH', 'SOL', 'LINK'].flatMap(base => {
+  const chartAsset = to === 'USDC' ? from : to;
+  const symbol = S.assetByKey[chartAsset]?.symbol?.name;
+  const candidates = S.syms.filter(s=>!s.halted && S.tickers[s.name]?.last);
+  const focusPair = (base:string) => {
+    if (from !== 'USDC') setAmount('100');
+    setFrom('USDC'); setTo(base);
+    if (S.net === 'mainnet') countEvent('Market selected');
+  };
+  const leaders = group === 'Featured' ? ['BTC','ETH','SOL','LINK']
+    : group === 'Saved' ? candidates.filter(s=>S.favs.includes(s.name)).map(s=>s.base)
+    : candidates.sort((a,b)=>group === 'Volume' ? S.tickers[b.name].quoteVol-S.tickers[a.name].quoteVol :
+      S.tickers[b.name].changePct-S.tickers[a.name].changePct).map(s=>s.base);
+  const markets = leaders.slice(0,4).flatMap(base => {
     const sym = S.assetByKey[base]?.symbol;
     if (!sym || sym.halted) return [];
     const t = S.tickers[sym.name];
@@ -3788,18 +3845,19 @@ function HomeView() {
       price: t?.last ? usd(t.last, t.last >= 100 ? 2 : 4) : '—' }];
   });
   return (
-    <div className="home-content">
-      <section className="home-intro" aria-labelledby="intro-title">
-        <MarketFlow />
-        <div className="intro-copy">
-          <a className="intro-badge" href={SODEX_SITE} target="_blank" rel="noopener noreferrer"><Layers size={15}/> Powered by SoDEX <ArrowUpRight size={13}/></a>
-          <h1 id="intro-title">Swap smarter.<br/><span>See every cost.</span></h1>
-          <p>Check live routes, fees and price impact before you trade. Stay in control of your wallet.</p>
-          <div className="intro-actions">
-            <button type="button" className="intro-markets" onClick={() => S.setView('markets')}>Explore markets <ArrowUpRight size={18}/></button>
-            <button type="button" className="intro-guide" onClick={() => S.setView('guide')}><span><Play fill="currentColor" size={11}/></span>How it works</button>
-          </div>
-        </div>
+    <div className="home-content trading-desk">
+      <div className="desk-top">
+        <div className="desk-brand"><MarketFlow/></div>
+        <h1>Trading desk</h1>
+        <span className="desk-feed" data-live={!!S.lastTick&&!S.marketErr}><i/>{S.marketErr?'Feed offline':S.lastTick?'SoDEX '+(S.net==='mainnet'?'live':'testnet'):'Connecting'}</span>
+        <button className="desk-plain" onClick={()=>setShare(true)}><Users size={16}/>Invite</button>
+        <button className="desk-soft desk-help" onClick={()=>S.setView('guide')}><Play size={13}/>How it works</button>
+      </div>
+      <div className="desk-grid-main">
+        <DeskChart net={S.net} load={fetchKlines} Token={TokenIcon} base={chartAsset} name={symbol}
+          span={span} onRange={setSpan} saved={!!symbol && S.favs.includes(symbol)} toggleSave={()=>symbol && S.toggleFav(symbol)}
+          onChoose={()=>setChartPicker(true)} onAlert={()=>setAlertOpen(true)} onShare={()=>setShare(true)} onRetry={S.reloadMarkets}
+          failed={!!S.marketErr} loading={S.marketLoading} quote={!S.marketErr && symbol ? S.tickers[symbol]:undefined}/>
         <SwapPreview extraFee={fee > 0} from={from} to={to} amount={amount} output={live ? num(live.out, 8) : '—'}
           payValue={equivalent(amt, a)} receiveValue={equivalent(live?.out ?? 0, b)}
           message={message} canRetry={unavailable && amt > 0} refreshing={refreshing}
@@ -3814,23 +3872,34 @@ function HomeView() {
           inputRef={input} Token={TokenIcon} onAmount={setAmount} onPick={setPicker}
           onReverse={reverse} onRefresh={() => { if (!a || !b) S.reloadMarkets(); else void refreshNow(); }}
           onSettings={() => S.setUi('settings', true)} onPreview={preview}/>
-      </section>
+      </div>
+      <Modal open={alertOpen} onClose={()=>setAlertOpen(false)} title="Price alerts" wide>
+        {alertOpen && <AlertsCard initialPair={symbol}/>}
+      </Modal>
+      <Modal open={share} onClose={()=>setShare(false)} title="Share this market">
+        {share && <ShareMarket base={chartAsset} span={span} mainnet={S.net==='mainnet'}><ReferralLink/></ShareMarket>}
+      </Modal>
+      <AssetPicker open={chartPicker} only="risk" current={chartAsset} onClose={()=>setChartPicker(false)} onPick={asset=>focusPair(asset.key)}/>
       <AssetPicker open={!!picker} current={picker === 'from' ? from : to} onClose={() => setPicker(null)}
         onPick={asset => {
           if (asset.key === (picker === 'from' ? to : from)) reverse();
           else if (picker === 'from') { if (asset.key !== from) setAmount(''); setFrom(asset.key); }
           else setTo(asset.key);
         }} />
-      <MarketPulse rows={markets} net={S.net} Token={TokenIcon} failed={!!S.marketErr} loading={S.marketLoading}
+      <MarketPulse group={group} onGroup={setGroup} rows={markets} net={S.net} Token={TokenIcon} failed={!!S.marketErr} loading={S.marketLoading}
         fetchPrices={fetchKlines} onRetry={S.reloadMarkets} onMore={() => S.setView('markets')} onSave={S.toggleFav}
         onSelect={base => {
-          if (from !== 'USDC') setAmount('100');
-          setFrom('USDC'); setTo(base);
-          if (S.net === 'mainnet') countEvent('Market selected');
+          focusPair(base);
           input.current?.focus({ preventScroll: true });
           input.current?.select();
           input.current?.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
         }} />
+      <div className="desk-tools">
+        <button onClick={()=>S.setView('pro')}><MarketFlow/><Gem size={22}/><strong>Pro Lab</strong><span>Compare returns, risk and correlations</span><DeskArrow size={18}/></button>
+        <button onClick={()=>S.setView('bots')}><Bot size={22}/><strong>Strategy lab</strong><span>Backtest and paper trade</span><DeskArrow size={18}/></button>
+        <button onClick={()=>S.setView('portfolio')}><PanelTop size={22}/><strong>Portfolio</strong><span>Balances, orders and fills</span><DeskArrow size={18}/></button>
+      </div>
+      {S.net==='mainnet' && <Sponsor placement="desk"/>}
       <div className="home-extra">
         {S.favs.length > 0 && <Watchlist />}
         <DailyBrief />
@@ -3995,6 +4064,7 @@ function WealthView() {
 }
 
 function MarketsHub() {
+  const S = useS();
   const [tab, setTab] = useState<'markets' | 'news' | 'etf' | 'sectors'>('markets');
   const news = useFeed(fetchNews);
   return (
@@ -4010,7 +4080,7 @@ function MarketsHub() {
       {tab === 'markets' && (
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
           <MarketsView />
-          <NewsPanel onAll={() => setTab('news')} />
+          <div><NewsPanel onAll={() => setTab('news')} />{S.net==='mainnet' && <Sponsor placement="markets"/>}</div>
         </div>
       )}
       {tab === 'news' && (
@@ -6663,18 +6733,19 @@ function DailyBrief() {
   );
 }
 
-type PriceAlert = { id: string; symbol: string; dir: 'above' | 'below'; price: number; created: number; firedAt?: number };
+type PriceAlert = { network?: Net; id: string; symbol: string; dir: 'above' | 'below'; price: number; created: number; firedAt?: number };
 const ALERTS_KEY = 'soswap.alerts.v1';
 
 /** Watches the tickers the app already polls and notifies when a pair crosses a price. Only runs while SoSwapDEX is open. */
 function useAlerts() {
   const S = useS();
-  const [list, setList] = useState<PriceAlert[]>([]);
-  const loaded = useRef(false);
-  useEffect(() => { setList(lsGet<PriceAlert[]>(ALERTS_KEY, [])); loaded.current = true; }, []);
-  useEffect(() => { if (loaded.current) lsSet(ALERTS_KEY, list.slice(0, 40)); }, [list]);
+  const [all, setList] = useState<PriceAlert[]>([]);
+  const list = all.filter(a => (a.network ?? 'mainnet') === S.net);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => { setList(lsGet<PriceAlert[]>(ALERTS_KEY, [])); setLoaded(true); }, []);
+  useEffect(() => { if (loaded) lsSet(ALERTS_KEY, all.slice(0, 40)); }, [all, loaded]);
   useEffect(() => {
-    if (!list.some((a) => !a.firedAt)) return;
+    if (S.marketErr || !list.some((a) => !a.firedAt)) return;
     const hit = list.filter((a) => { const t = S.tickers[a.symbol]; return !a.firedAt && t && (a.dir === 'above' ? t.last >= a.price : t.last <= a.price); });
     if (!hit.length) return;
     setList((l) => l.map((a) => (hit.some((h) => h.id === a.id) ? { ...a, firedAt: Date.now() } : a)));
@@ -6685,7 +6756,7 @@ function useAlerts() {
       try { if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('SoSwapDEX price alert', { body: text, icon: '/icons/icon-192.png' }); } catch { /* ignore */ }
     }
   }, [S.tickers]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { list, add: (a: Omit<PriceAlert, 'id' | 'created'>) => setList((l) => [{ ...a, id: Math.random().toString(36).slice(2, 10), created: Date.now() }, ...l]), remove: (id: string) => setList((l) => l.filter((x) => x.id !== id)) };
+  return { list, add: (a: Omit<PriceAlert, 'id' | 'created'>) => setList((l) => [{ ...a, network:S.net, id: Math.random().toString(36).slice(2, 10), created: Date.now() }, ...l]), remove: (id: string) => setList((l) => l.filter((x) => x.id !== id)) };
 }
 
 const AlertsCtx = createContext<(ReturnType<typeof useAlerts> & { watch: ReturnType<typeof useWatchAlerts> }) | null>(null);
@@ -6698,10 +6769,10 @@ function AlertsHost({ children }: { children: React.ReactNode }) {
   return <AlertsCtx.Provider value={value}>{children}</AlertsCtx.Provider>;
 }
 
-function AlertsCard() {
+function AlertsCard({initialPair}:{initialPair?:string} = {}) {
   const S = useS();
   const { list, add, remove } = useContext(AlertsCtx)!;
-  const [pair, setPair] = useState(S.selected);
+  const [pair, setPair] = useState(initialPair || S.selected);
   const [dir, setDir] = useState<'above' | 'below'>('above');
   const [price, setPrice] = useState('');
   const [perm, setPerm] = useState<string>('default');
@@ -6711,16 +6782,16 @@ function AlertsCard() {
   const ask = async () => { try { setPerm(await Notification.requestPermission()); } catch { /* ignore */ } };
   return (
     <>
-    <WatchAlertsCard />
+    {!initialPair && <WatchAlertsCard />}
     <Card className="p-4">
-      <p className="mb-3 text-[13px] text-zinc-400">Set a price and walk away from the screen. Alerts help you avoid chasing a move: decide your level first, then act when it arrives.</p>
+      <p className="mb-3 text-[13px] text-zinc-400">Choose a price level for {S.net === 'mainnet' ? 'Mainnet' : 'Testnet'}. An alert never submits a trade.</p>
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="Pair"><PairSelect value={pair} onChange={(v) => { setPair(v); setPrice(''); }} /></Field>
         <Field label="When the price is"><Segmented value={dir} onChange={setDir} options={[{ value: 'above', label: 'At or above' }, { value: 'below', label: 'At or below' }]} /></Field>
         <Field label="Price" hint={last ? `now ${last}` : undefined}><AmountInput value={price} onChange={setPrice} placeholder={last ? String(last) : '0'} suffix="USDC" label="Alert price" /></Field>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button variant="primary" disabled={!(p > 0)} onClick={() => { add({ symbol: pair, dir, price: p }); setPrice(''); S.toast('ok', 'Alert added.'); }}>Add alert</Button>
+        <Button variant="primary" disabled={!Number.isFinite(p) || !(p > 0) || !S.symByName[pair]} onClick={() => { add({ symbol: pair, dir, price: p }); setPrice(''); S.toast('ok', 'Alert added.'); }}>Add alert</Button>
         {perm === 'default' && <Button onClick={ask}>Allow notifications</Button>}
       </div>
       {perm === 'denied' && <div className="mt-3"><Notice tone="warn">Notifications are blocked in this browser. You will still see an alert inside SoSwapDEX while it is open.</Notice></div>}
@@ -7104,7 +7175,7 @@ function usePerpAcct(net: Net, address?: string) {
   const owner = net + ':' + address;
   const [approval, setApproval] = useState<{owner: string; rate: number}>();
   const builderLoaded = approval?.owner === owner;
-  const builderFee = builderLoaded ? approvedRate(BUILDER_FEE, approval?.rate) : 0;
+  const builderFee = builderLoaded ? approvedRate(perpsRate(BUILDER_FEE), approval?.rate) : 0;
   const request = useRef(0);
   const reloadBuilder = useCallback(async () => {
     if (!BUILDER_ID || !address) return 0;
@@ -7378,7 +7449,7 @@ function PerpOrderForm({ sym, t, acct, form, setForm, risk, setRisk, reload, bui
           : BUILDER_ID > 0 && !builderLoaded && !form.reduceOnly ? <Button disabled loading className="w-full">Checking fees…</Button>
           : feeNeeded ? (
             <div className="space-y-2">
-              <Notice tone="info">Optional support for SoSwapDEX costs up to {bpText(BUILDER_FEE)} per fill in addition to exchange fees. You can skip this step.</Notice>
+              <Notice tone="info">Optional support for SoSwapDEX costs up to {bpText(perpsRate(BUILDER_FEE))} per fill in addition to exchange fees. You can skip this step.</Notice>
               <Button variant="primary" size="lg" className="w-full" loading={feeBusy} onClick={approveFee}><ShieldCheck className="h-4 w-4" />Approve optional fee</Button>
               <Button className="w-full" disabled={feeBusy} onClick={() => setFeeSkipped(true)}>Continue without app fee</Button>
             </div>
@@ -7618,11 +7689,12 @@ function PerpPaperCard({ paper, tks, onClear }: { paper: { open: PaperPos[]; clo
 }
 
 const NAV: { id: View; label: string; icon: React.ReactNode }[] = [
-  { id: 'home', label: 'Home', icon: <Home className="h-[18px] w-[18px]" /> },
+  { id: 'home', label: 'Desk', icon: <LayoutDashboard className="h-[18px] w-[18px]" /> },
   { id: 'swap', label: 'Swap', icon: <ArrowDownUp className="h-[18px] w-[18px]" /> },
   { id: 'perps', label: 'Perps', icon: <TrendingUp className="h-[18px] w-[18px]" /> },
   { id: 'markets', label: 'Markets', icon: <BarChart3 className="h-[18px] w-[18px]" /> },
   { id: 'wealth', label: 'Wealth', icon: <Coins className="h-[18px] w-[18px]" /> },
+  { id: 'pro', label: 'Pro Lab', icon: <Gem size={18}/> },
   { id: 'cross', label: 'Cross-Chain', icon: <Link2 className="h-[18px] w-[18px]" /> },
   { id: 'bots', label: 'Bots', icon: <Bot className="h-[18px] w-[18px]" /> },
   { id: 'skills', label: 'Skills', icon: <SkillsMark size={20} /> },
@@ -7663,8 +7735,50 @@ function WalletButton() {
   );
 }
 
+function DeskSearch({close}:{close:()=>void}) {
+  const S=useS();
+  const [text,setText]=useState('');
+  const [active,setActive]=useState(0);
+  const q=text.trim().toLowerCase();
+  const nav=[...NAV,{id:'portfolio' as const,label:'Portfolio',icon:<History size={18}/>}];
+  const pages=nav.filter(i=>i.label.toLowerCase().includes(q)).map(i=>({
+    title:i.label,icon:i.icon,detail:'Page',open:()=>S.setView(i.id),
+  }));
+  const markets=S.syms.filter(i=>!i.halted && i.base.toLowerCase().includes(q))
+    .sort((a,b)=>Number(b.base.toLowerCase()===q)-Number(a.base.toLowerCase()===q)||(S.tickers[b.name]?.quoteVol??0)-(S.tickers[a.name]?.quoteVol??0))
+    .map(i=>({title:i.base+' / USDC',icon:<TokenIcon name={i.base} size={22}/>,detail:'Spot chart',open:()=>{
+      S.setView('home', i.base); window.scrollTo({top:0});
+    }}));
+  const rows = [...markets.slice(0,q?16:4),...pages];
+  const select = (index:number)=>{ if(rows[index]){ close();rows[index].open(); } };
+  return <div className="desk-search">
+    <input autoFocus placeholder="Search markets and pages" aria-label="Search markets and pages" value={text}
+      onChange={e=>{setText(e.target.value);setActive(0);}}
+      onKeyDown={e=>{
+        if(e.key==='Enter')select(active);
+        if (rows.length && ['ArrowUp','ArrowDown'].includes(e.key)) {
+          e.preventDefault();
+          const index=(active+(e.key==='ArrowUp'?-1:1)+rows.length)%rows.length;
+          setActive(index);document.getElementById('choice-'+index)?.scrollIntoView({block:'nearest'});
+        }
+      }}/>
+    <div>{rows.map((r,i)=><button id={'choice-'+i} key={r.title} data-active={i===active} onMouseMove={()=>setActive(i)} onClick={()=>select(i)}>{r.icon}{r.title}<span>{r.detail}</span></button>)}
+    {!rows.length&&<p>No matching markets or pages.</p>}</div>
+  </div>;
+}
+
 function Header() {
   const S = useS();
+  const [search,setSearch]=useState(false);
+  useEffect(()=>{
+    const shortcut=(e:KeyboardEvent)=>{
+      if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='k' && !document.querySelector('[role="dialog"]')) {
+        e.preventDefault();setExpanded(false);setSearch(true);
+      }
+    };
+    window.addEventListener('keydown',shortcut);
+    return ()=>window.removeEventListener('keydown',shortcut);
+  },[]);
   const [expanded, setExpanded] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
@@ -7690,6 +7804,7 @@ function Header() {
     </button>
   );
   return (
+    <>
     <header className="ss-header site-header">
       <div className="site-bar">
         <button className="site-logo" onClick={() => open('home')} aria-label="SoSwapDEX home"><Logo size={40} glow={false} /><Wordmark /></button>
@@ -7699,6 +7814,7 @@ function Header() {
             <span>More <ChevronDown size={15}/></span>{expanded ? <X size={22}/> : <Menu size={22}/>}
           </button>
           {expanded && <nav className="site-popup ss-fade" aria-label="More">
+            <button className="mobile-search" onClick={()=>{setExpanded(false);setSearch(true);}}><Search size={18}/> Search</button>
             <div>{NAV.slice(0, 5).map(navLink)}</div>
             {NAV.slice(5).map(navLink)}
             <button type="button" onClick={() => { setExpanded(false); window.dispatchEvent(new Event('soswap:open-assistant')); }}><Bot size={18} />SoSwapDEX AI</button>
@@ -7706,15 +7822,34 @@ function Header() {
             <button type="button" onClick={() => { setExpanded(false); S.setUi('settings', true); }}><Settings size={18} />Settings</button>
           </nav>}
         </div>
-        <div className="site-account"><NetPill /><WalletButton /></div>
+        <div className="site-account">
+          <button className="desk-find" aria-label="Search markets and pages" onClick={()=>setSearch(true)}><Search size={16}/><kbd>Ctrl K</kbd></button>
+          <button className="desk-pro" aria-current={S.view==='pro'?'page':undefined} onClick={()=>open('pro')}><Gem size={15}/>Pro</button>
+          <NetPill /><WalletButton />
+        </div>
       </div>
     </header>
+    <nav aria-label="Quick navigation" className="desk-dock">
+      {NAV.filter(i=>['home','markets','swap','perps','pro'].includes(i.id)).map(navLink)}
+    </nav>
+    <Modal open={search} onClose={()=>setSearch(false)} title="Jump to">
+      <DeskSearch close={()=>setSearch(false)}/>
+    </Modal>
+    </>
   );
 }
 
 function Shell() {
   const S = useS();
   const view = S.view;
+  const tracked = useRef(false);
+  useEffect(()=>{
+    const ref = new URLSearchParams(location.search).get('ref');
+    if (!tracked.current && ref && /^[a-z0-9_-]{2,24}$/i.test(ref) && lsGet('soswap.net','mainnet')==='mainnet') {
+      tracked.current=true;
+      countEvent('Campaign visit');
+    }
+  },[]);
   useEffect(() => { try { window.scrollTo({ top: 0, left: 0 }); } catch { /* ignore */ } }, [view]);
   useEffect(() => {
     const onFill = (e: Event) => {
@@ -7734,7 +7869,7 @@ function Shell() {
     document.documentElement.dataset.soswapView = view;
     return () => { delete document.documentElement.dataset.soswapView; };
   }, [view]);
-  const Page = { home: HomeView, swap: SwapView, perps: PerpsView, markets: MarketsHub, cross: CrossChainView, bots: BotsView, skills: SkillsView, guide: GuideView, portfolio: PortfolioView, wealth: WealthView }[view];
+  const Page = { pro: ResearchView, home: HomeView, swap: SwapView, perps: PerpsView, markets: MarketsHub, cross: CrossChainView, bots: BotsView, skills: SkillsView, guide: GuideView, portfolio: PortfolioView, wealth: WealthView }[view];
   return (
     <div className="site-shell relative min-h-screen overflow-x-clip font-sans text-zinc-200" data-home={view === 'home'}>
       <div aria-hidden className="ss-bg"><div className="ss-bg-grid" /><div className="ss-bg-grain" /></div>

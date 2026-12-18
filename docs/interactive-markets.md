@@ -1,4 +1,6 @@
-# SoSwapDEX release notes
+# Quick swap release notes
+
+For the current trading desk and monetization settings, see [Operating SoSwapDEX](trading-desk.md).
 
 ## What visitors can try
 
